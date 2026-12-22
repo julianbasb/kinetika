@@ -37,6 +37,7 @@ const state = {
   videoObjectUrl: null,
   cancelProc: false,
   landmarkerCache: {},
+  globalLastTsMs: 0,
   lastRafTs: 0,
   accumS: 0,
 };
@@ -523,44 +524,110 @@ function drawCurveChart() {
 }
 
 // ---------- MediaPipe Pose Landmarker 100% en el navegador ----------
-async function getLandmarker(modelKey) {
-  if (state.landmarkerCache[modelKey]) return state.landmarkerCache[modelKey];
+async function createLandmarkerWithDelegate(modelKey, delegate) {
   const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs");
   const fileset = await vision.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm");
   const url = MODEL_URLS[modelKey] || MODEL_URLS.full;
+  return vision.PoseLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: url, delegate },
+    runningMode: "VIDEO",
+    numPoses: 5,
+    minPoseDetectionConfidence: 0.4,
+    minPosePresenceConfidence: 0.4,
+    minTrackingConfidence: 0.4,
+  });
+}
+
+async function getLandmarker(modelKey, forceCpu = false) {
+  const cacheKey = `${modelKey}:${forceCpu ? "CPU" : "AUTO"}`;
+  if (state.landmarkerCache[cacheKey]) return state.landmarkerCache[cacheKey];
   let lm;
-  try {
-    lm = await vision.PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: url, delegate: "GPU" },
-      runningMode: "VIDEO",
-      numPoses: 5,
-      minPoseDetectionConfidence: 0.45,
-      minPosePresenceConfidence: 0.45,
-      minTrackingConfidence: 0.45,
-    });
-  } catch {
-    lm = await vision.PoseLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: url, delegate: "CPU" },
-      runningMode: "VIDEO",
-      numPoses: 5,
-      minPoseDetectionConfidence: 0.45,
-      minPosePresenceConfidence: 0.45,
-      minTrackingConfidence: 0.45,
-    });
+  let usedDelegate = "CPU";
+  if (!forceCpu) {
+    try {
+      lm = await createLandmarkerWithDelegate(modelKey, "GPU");
+      usedDelegate = "GPU";
+    } catch (gpuErr) {
+      console.warn("GPU delegate no disponible, usando CPU:", gpuErr);
+      lm = await createLandmarkerWithDelegate(modelKey, "CPU");
+      usedDelegate = "CPU";
+    }
+  } else {
+    lm = await createLandmarkerWithDelegate(modelKey, "CPU");
   }
-  state.landmarkerCache[modelKey] = lm;
+  lm._kinetikaDelegate = usedDelegate;
+  state.landmarkerCache[cacheKey] = lm;
   return lm;
 }
 
-function seekVideo(v, t) {
+function waitForEventOrTimeout(target, eventName, timeoutMs = 4500) {
   return new Promise((resolve, reject) => {
-    const onSeek = () => { cleanup(); resolve(); };
-    const onErr = () => { cleanup(); reject(new Error("No se pudo leer el fotograma del vídeo.")); };
-    const cleanup = () => { v.removeEventListener("seeked", onSeek); v.removeEventListener("error", onErr); };
-    v.addEventListener("seeked", onSeek, { once: true });
-    v.addEventListener("error", onErr, { once: true });
-    v.currentTime = Math.max(0, Math.min(v.duration || t, t));
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      target.removeEventListener(eventName, onOk);
+      target.removeEventListener("error", onErr);
+      fn(arg);
+    };
+    const onOk = () => finish(resolve);
+    const onErr = () => finish(reject, new Error("No se pudo decodificar el fotograma del vídeo."));
+    const timer = setTimeout(() => finish(resolve), timeoutMs);
+    target.addEventListener(eventName, onOk, { once: true });
+    target.addEventListener("error", onErr, { once: true });
   });
+}
+
+async function ensureVideoReady(v) {
+  if (v.readyState >= 2 && v.videoWidth > 0) return;
+  await new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      v.removeEventListener("loadeddata", checkReady);
+      v.removeEventListener("canplay", checkReady);
+      v.removeEventListener("loadedmetadata", checkMeta);
+      v.removeEventListener("error", onErr);
+      fn(arg);
+    };
+    const checkReady = () => {
+      if (v.readyState >= 2 && v.videoWidth > 0) finish(resolve);
+    };
+    const checkMeta = () => {
+      // Forzar carga del primer frame en navegadores móviles
+      if (v.readyState >= 2 && v.videoWidth > 0) finish(resolve);
+      else try { v.currentTime = 0.001; } catch {}
+    };
+    const onErr = () => finish(reject, new Error("Formato de vídeo no soportado. Prueba MP4 (H.264) o WebM."));
+    const timer = setTimeout(() => {
+      if (v.videoWidth > 0) finish(resolve);
+      else finish(reject, new Error("El vídeo tardó demasiado en cargar. Prueba un clip más corto o MP4 (H.264)."));
+    }, 15000);
+    v.addEventListener("loadeddata", checkReady);
+    v.addEventListener("canplay", checkReady);
+    v.addEventListener("loadedmetadata", checkMeta);
+    v.addEventListener("error", onErr);
+    v.load();
+  });
+}
+
+async function seekVideo(v, t) {
+  const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : t;
+  const target = Math.max(0, Math.min(Math.max(0, dur - 0.02), t));
+  // Evitar el deadlock clásico de HTML5 <video> cuando currentTime ya coincide con target (t === 0)
+  if (Math.abs((v.currentTime || 0) - target) < 0.008 && v.readyState >= 2) {
+    return;
+  }
+  const wait = waitForEventOrTimeout(v, "seeked", 4000);
+  v.currentTime = target;
+  await wait;
+}
+
+function yieldUI() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 function reanalyzeCurrentVideo(exerciseId) {
@@ -573,46 +640,88 @@ async function processVideoInBrowser(file) {
   if (!file) return;
   state.cancelProc = false;
   $("loading-overlay").hidden = false;
-  $("loading-bar").style.width = "4%";
-  $("loading-title").textContent = `Cargando MediaPipe (${$("model-select").value})...`;
-  $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché de tu navegador. Tu vídeo NO sale de tu equipo.";
+  $("loading-bar").style.width = "3%";
+  $("loading-title").textContent = `Preparando «${file.name}»...`;
+  $("loading-sub").textContent = "Cargando vídeo localmente (no se sube a ningún servidor)...";
 
   const objUrl = URL.createObjectURL(file);
   const probe = document.createElement("video");
   probe.muted = true;
   probe.playsInline = true;
+  probe.setAttribute("playsinline", "");
+  probe.setAttribute("muted", "");
+  probe.preload = "auto";
+  probe.style.cssText = "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.001;pointer-events:none;";
+  document.body.appendChild(probe);
   probe.src = objUrl;
 
+  const inferCanvas = document.createElement("canvas");
+  const inferCtx = inferCanvas.getContext("2d", { willReadFrequently: false });
+
   try {
-    await new Promise((res, rej) => {
-      probe.onloadedmetadata = res;
-      probe.onerror = () => rej(new Error("Formato de vídeo no soportado por el navegador. Prueba MP4 (H.264) o WebM."));
-    });
-    const landmarker = await getLandmarker($("model-select").value);
+    await ensureVideoReady(probe);
     const dur = probe.duration;
-    if (!dur || !isFinite(dur)) throw new Error("Duración del vídeo inválida.");
-    // Muestrear a ~20 fps (máx 45s / 900 frames para ir rápido y fluido en móvil y PC)
-    const sampleFps = dur > 30 ? 15 : 20;
+    if (!dur || !Number.isFinite(dur) || dur < 0.3) throw new Error("Duración del vídeo inválida o demasiado corta.");
+
+    const modelKey = $("model-select").value;
+    $("loading-bar").style.width = "6%";
+    $("loading-title").textContent = `Cargando MediaPipe (${modelKey})...`;
+    $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché de tu navegador.";
+    await yieldUI();
+    let landmarker = await getLandmarker(modelKey, false);
+
+    // Escalar inferencia a máx 640px de ancho para ir rápido en móvil y portátil (mantiene precisión completa)
+    const srcW = probe.videoWidth || 640;
+    const srcH = probe.videoHeight || 360;
+    const scale = Math.min(1, 640 / Math.max(srcW, srcH));
+    inferCanvas.width = Math.max(2, Math.round(srcW * scale));
+    inferCanvas.height = Math.max(2, Math.round(srcH * scale));
+
+    const sampleFps = dur > 25 ? 12 : 15;
     const maxDur = Math.min(dur, 45);
     const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
     const candsPerFrame = [];
     const allTs = [];
-    let lastMs = -1;
 
     $("loading-title").textContent = `Analizando «${file.name}»...`;
+    $("loading-sub").textContent = `0/${totalSteps} fotogramas · Motor ${landmarker._kinetikaDelegate}`;
+    await yieldUI();
+
     for (let i = 0; i < totalSteps; i++) {
       if (state.cancelProc) throw new Error("Análisis cancelado.");
       const t = i / sampleFps;
       await seekVideo(probe, t);
-      const tsMs = Math.max(lastMs + 1, Math.round(t * 1000));
-      lastMs = tsMs;
-      const result = landmarker.detectForVideo(probe, tsMs);
+
+      if (probe.readyState < 2 && i > 0) {
+        await waitForEventOrTimeout(probe, "loadeddata", 1500);
+      }
+      inferCtx.drawImage(probe, 0, 0, inferCanvas.width, inferCanvas.height);
+
+      state.globalLastTsMs += Math.max(1, Math.round(1000 / sampleFps));
+
+      let result;
+      try {
+        result = landmarker.detectForVideo(inferCanvas, state.globalLastTsMs);
+      } catch (infErr) {
+        // Si el delegado GPU falla en la primera inferencia (común en algunos drivers WebGL), reintentar en CPU
+        if (landmarker._kinetikaDelegate !== "CPU") {
+          console.warn("Reintentando inferencia con delegado CPU:", infErr);
+          landmarker = await getLandmarker(modelKey, true);
+          state.globalLastTsMs += 50;
+          result = landmarker.detectForVideo(inferCanvas, state.globalLastTsMs);
+        } else {
+          throw infErr;
+        }
+      }
+
       const cands = (result.landmarks || []).map((lms) => lms.map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
       candsPerFrame.push(cands);
       allTs.push(t);
-      const pct = Math.round(((i + 1) / totalSteps) * 100);
+
+      const pct = Math.min(99, 6 + Math.round(((i + 1) / totalSteps) * 93));
       $("loading-bar").style.width = `${pct}%`;
-      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · Detectando personas y aislando al atleta principal`;
+      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · ${cands.length} persona(s) · ${landmarker._kinetikaDelegate}`;
+      if (i % 2 === 0 || i === totalSteps - 1) await yieldUI();
     }
 
     const { isolated, stats } = selectPrimarySubject(candsPerFrame);
@@ -659,9 +768,12 @@ async function processVideoInBrowser(file) {
     const isoMsg = stats.distractor_people_count > 0 ? ` · ${stats.distractor_people_count} persona(s) de fondo filtradas` : "";
     showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}`, 5000);
   } catch (err) {
-    if (err.message !== "Análisis cancelado.") showToast(err.message, 6000);
+    console.error("Error procesando vídeo:", err);
+    if (err.message !== "Análisis cancelado.") showToast(`Error: ${err.message}`, 7000);
     if (!state.hasVideo) URL.revokeObjectURL(objUrl);
   } finally {
+    probe.removeAttribute("src");
+    probe.remove();
     $("loading-overlay").hidden = true;
   }
 }
