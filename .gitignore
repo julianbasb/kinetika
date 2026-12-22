@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Outputs & temp uploads
+outputs/
+uploads/
+*.raw.mp4
+
+# Modelos locales grandes (la web los carga desde CDN oficial de Google MediaPipe)
+models/*.task
+
+# OS
+.DS_Store

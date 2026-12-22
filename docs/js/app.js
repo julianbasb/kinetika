@@ -1,0 +1,796 @@
+import {
+  LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
+  selectPrimarySubject, interpolateMissing, analyzePoseSequence,
+  generateDemoReport, renderMarkdownSummary,
+} from "./engine.js";
+
+const MODEL_URLS = {
+  lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+  full: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+  heavy: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task",
+};
+
+const COLORS = {
+  left: "#38bdf8",
+  right: "#fb923c",
+  center: "#e8edf3",
+  good: "#22c55e",
+  warn: "#f59e0b",
+  err: "#ef4444",
+  ghost: "rgba(232, 237, 243, 0.36)",
+};
+
+const state = {
+  report: null,
+  rawPoses: null,
+  rawTimestamps: null,
+  rawFps: 20,
+  rawMeta: null,
+  idealCache: {},
+  idealRefFrames: null,
+  currentExercise: "squat",
+  demoMode: "ideal",
+  frameIdx: 0,
+  playing: true,
+  speed: 1,
+  hasVideo: false,
+  videoObjectUrl: null,
+  cancelProc: false,
+  landmarkerCache: {},
+  lastRafTs: 0,
+  accumS: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("pose-canvas");
+const ctx = canvas.getContext("2d");
+const curveCanvas = $("curve-canvas");
+const cctx = curveCanvas.getContext("2d");
+const videoEl = $("source-video");
+
+// Offscreen canvases para difuminar el fondo y aislar a la persona principal en vivo
+const bgCanvas = document.createElement("canvas");
+const bgCtx = bgCanvas.getContext("2d");
+const maskCanvas = document.createElement("canvas");
+const maskCtx = maskCanvas.getContext("2d");
+
+function showToast(msg, ms = 3600) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+function resizeCanvases() {
+  const stageRect = $("stage-frame").getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (stageRect.width > 0 && stageRect.height > 0) {
+    canvas.width = Math.round(stageRect.width * dpr);
+    canvas.height = Math.round(stageRect.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  const curveRect = curveCanvas.parentElement.getBoundingClientRect();
+  if (curveRect.width > 0) {
+    const cw = Math.round(curveRect.width);
+    const ch = 185;
+    curveCanvas.width = cw * dpr;
+    curveCanvas.height = ch * dpr;
+    curveCanvas.style.height = ch + "px";
+    cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  drawCurrentFrame();
+  drawCurveChart();
+}
+
+function loadDemo(exerciseId, mode = "ideal") {
+  const ex = ["squat", "deadlift", "bicep_curl", "pushup"].includes(exerciseId) ? exerciseId : "squat";
+  state.currentExercise = ex;
+  state.demoMode = mode;
+  state.hasVideo = false;
+  state.rawPoses = null;
+  if (state.videoObjectUrl) {
+    URL.revokeObjectURL(state.videoObjectUrl);
+    state.videoObjectUrl = null;
+  }
+  videoEl.pause();
+  videoEl.removeAttribute("src");
+  $("demo-segmented").hidden = false;
+  $("btn-record-webm").hidden = true;
+  $("btn-demo-ideal").classList.toggle("active", mode === "ideal");
+  $("btn-demo-fault").classList.toggle("active", mode === "fault");
+  $("btn-demo-fatigue").classList.toggle("active", mode === "fatigue");
+
+  const rep = generateDemoReport(ex, mode, 25);
+  if (mode === "ideal") {
+    state.idealCache[ex] = rep.frames;
+    state.idealRefFrames = rep.frames;
+  } else {
+    if (!state.idealCache[ex]) state.idealCache[ex] = generateDemoReport(ex, "ideal", 25).frames;
+    state.idealRefFrames = state.idealCache[ex];
+  }
+  applyReport(rep, true);
+}
+
+function applyReport(report, isDemo = false) {
+  state.report = report;
+  state.frameIdx = 0;
+  state.accumS = 0;
+
+  const ex = report.exercise, sm = report.summary, meta = report.meta, ft = report.fatigue || {};
+  const iso = meta.isolation || null;
+  const badge = $("source-badge");
+  if (isDemo || meta.is_demo) {
+    badge.textContent = "Simulación de ejemplo";
+    badge.className = "status-tag status-demo";
+  } else {
+    const extraIso = iso && iso.distractor_people_count > 0 ? ` · ${iso.distractor_people_count} fondo desc.` : "";
+    badge.textContent = `Sujeto aislado · ${meta.detection_rate ?? 100}% tracking${extraIso}`;
+    badge.className = "status-tag status-live";
+  }
+  $("source-filename").textContent = `${ex.name_es} · ${meta.filename} (${meta.duration_s}s, vista ${meta.view_plane})`;
+
+  const score = Math.round(sm.form_score);
+  const circ = 2 * Math.PI * 37;
+  const ring = $("score-ring-fg");
+  const tone = sm.verdict_tone === "good" ? COLORS.good : sm.verdict_tone === "warning" ? COLORS.warn : COLORS.err;
+  ring.style.stroke = tone;
+  ring.style.strokeDasharray = String(circ);
+  ring.style.strokeDashoffset = String(circ * (1 - score / 100));
+  $("metric-score").textContent = String(score);
+  $("verdict-label").textContent = sm.verdict_label;
+  $("verdict-label").style.color = tone;
+  $("exercise-heading").textContent = ex.name_es + (ex.auto_detected ? ` (auto ${Math.round(ex.confidence * 100)}%)` : "");
+  $("exercise-desc").textContent = ex.description_es;
+  $("detect-reasons").textContent = ex.detection_reasons_es?.length ? `Detección: ${ex.detection_reasons_es[0]}` : "";
+
+  // Botones de candidatos alternativos si hay vídeo real cargado
+  const candEl = $("candidate-pills");
+  candEl.innerHTML = "";
+  if (state.rawPoses && ex.candidates?.length) {
+    ex.candidates.forEach((c) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-ghost btn-sm";
+      b.style.fontSize = "11px";
+      b.style.padding = "2px 7px";
+      if (c.id === ex.id) b.style.borderColor = COLORS.left;
+      b.textContent = `${c.name_es} ${Math.round(c.confidence * 100)}%`;
+      b.onclick = () => {
+        $("exercise-select").value = c.id;
+        reanalyzeCurrentVideo(c.id);
+      };
+      candEl.appendChild(b);
+    });
+  }
+
+  // Tarjeta RIR
+  const rirCol = ft.zone === "failure" ? COLORS.err : ft.zone === "near_failure" ? COLORS.warn : ft.zone === "moderate" ? COLORS.left : COLORS.good;
+  $("metric-rir").textContent = ft.rir_range_label || "Sin datos";
+  $("metric-rir").style.color = rirCol;
+  $("metric-rir-conf").textContent = `Conf. ${ft.confidence || "baja"}`;
+  $("metric-rir-conf").className = `issue-badge ${ft.zone === "failure" ? "badge-error" : ft.zone === "near_failure" ? "badge-warning" : "badge-good"}`;
+  $("metric-vloss").textContent = `Pérdida vel. ${Math.round(ft.velocity_loss_pct || 0)}%`;
+
+  // KPIs
+  $("metric-reps").textContent = `${sm.valid_reps} / ${sm.total_reps}`;
+  $("metric-depth").textContent = `${Math.round(sm.depth_pct)}%`;
+  $("metric-rom-sub").textContent = `${Math.round(sm.rom_deg)}° de recorrido`;
+  $("metric-tempo").textContent = `${sm.avg_eccentric_s.toFixed(1)} / ${sm.avg_concentric_s.toFixed(1)}s`;
+  $("metric-sym").textContent = sm.symmetry_pct !== null && sm.symmetry_pct !== undefined ? `${Math.round(sm.symmetry_pct)}%` : "N/A";
+  $("metric-sym-sub").textContent = sm.symmetry_pct !== null && sm.symmetry_pct !== undefined ? "simetría bilateral" : "vista lateral (1 plano)";
+
+  $("curve-title").textContent = `${ex.primary_label_es} frente a la referencia ideal`;
+  $("curve-match-chip").textContent = `Coincidencia ${Math.round(sm.curve_match_pct)}% · RMSE ${sm.rmse_deg}°`;
+
+  const slider = $("timeline-slider");
+  slider.min = "0";
+  slider.max = String(Math.max(0, report.frames.length - 1));
+  slider.value = "0";
+
+  renderMusclePanel(report.muscles, sm.disclaimer_es);
+  renderFatiguePanel(ft);
+  renderRepsPanel(report.reps);
+  renderIssuesPanel(report.issues);
+  drawCurrentFrame();
+  drawCurveChart();
+}
+
+function renderMusclePanel(muscles, disclaimer) {
+  document.querySelectorAll(".muscle-region").forEach((el) => { el.style.fill = "#242b38"; el.style.opacity = "0.95"; });
+  const roleEs = { primary: "Principal", secondary: "Secundario", stabilizer: "Estabilizador", compensatory: "Compensación" };
+  const list = $("muscle-list");
+  list.innerHTML = "";
+  [...muscles].sort((a, b) => b.activation_pct - a.activation_pct).forEach((m) => {
+    const fill = m.status === "overload" || m.is_compensatory ? COLORS.err : m.status === "under" ? COLORS.warn : m.role === "primary" ? COLORS.good : COLORS.left;
+    document.querySelectorAll(`[data-muscle="${m.muscle_id}"]`).forEach((p) => { p.style.fill = fill; p.style.opacity = String(0.35 + (m.activation_pct / 100) * 0.65); });
+    const row = document.createElement("div");
+    row.className = "muscle-row";
+    row.innerHTML = `<div class="muscle-name">${m.name_es}<small>${roleEs[m.role] || m.role}</small></div><div class="bar-bg"><div class="bar-fg" style="width:${Math.round(m.activation_pct)}%;background:${fill}"></div></div><span class="mono" style="text-align:right;color:${fill}">${Math.round(m.activation_pct)}%</span>`;
+    list.appendChild(row);
+  });
+  $("disclaimer-text").textContent = disclaimer || "";
+}
+
+function renderFatiguePanel(ft) {
+  $("fatigue-explanation").textContent = ft.explanation_es || "Sin datos suficientes.";
+  $("fatigue-disclaimer").textContent = ft.disclaimer_es || "";
+  $("fatigue-metrics-row").innerHTML = `
+    <div class="fatigue-mini"><strong>-${Math.round(ft.velocity_loss_pct || 0)}%</strong><span>Velocidad</span></div>
+    <div class="fatigue-mini"><strong>-${Math.round(ft.depth_drop_pct || 0)}%</strong><span>Profundidad</span></div>
+    <div class="fatigue-mini"><strong>${ft.sticking_point_detected ? `Rep #${ft.sticking_point_rep}` : "No"}</strong><span>Sticking pt.</span></div>
+  `;
+  const list = $("fatigue-list");
+  list.innerHTML = "";
+  (ft.per_rep_fatigue || []).forEach((p) => {
+    const col = p.estimated_rir <= 1.0 ? COLORS.err : p.estimated_rir <= 2.3 ? COLORS.warn : COLORS.good;
+    const pct = Math.max(8, Math.min(100, Math.round(p.grind_score)));
+    const row = document.createElement("div");
+    row.className = "muscle-row";
+    row.innerHTML = `<div class="muscle-name">Rep #${p.rep}<small>${p.con_vel_deg_s}°/s · -${Math.round(p.velocity_loss_pct)}%</small></div><div class="bar-bg"><div class="bar-fg" style="width:${pct}%;background:${col}"></div></div><span class="mono" style="text-align:right;color:${col}">RIR ${p.estimated_rir}</span>`;
+    list.appendChild(row);
+  });
+}
+
+function renderRepsPanel(reps) {
+  const el = $("reps-list");
+  el.innerHTML = "";
+  if (!reps.length) {
+    el.innerHTML = `<p class="tab-hint">No se segmentaron repeticiones completas. Prueba con un clip que muestre al menos 1–2 repeticiones claras de cuerpo completo.</p>`;
+    return;
+  }
+  reps.forEach((r) => {
+    const col = r.form_score >= 85 ? COLORS.good : r.form_score >= 70 ? COLORS.warn : COLORS.err;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "rep-item";
+    b.innerHTML = `<span class="rep-num">#${r.rep}</span><div><div style="font-weight:600;font-size:12.5px;">Prof. ${Math.round(r.depth_pct)}% · ${Math.round(r.rom_deg)}° ROM</div><div class="rep-meta">${r.start_t}–${r.end_t}s · Exc ${r.eccentric_s}s / Conc ${r.concentric_s}s</div></div><span class="rep-score" style="color:${col}">${Math.round(r.form_score)}</span>`;
+    b.onclick = () => jumpToFrame(r.start_idx, true);
+    el.appendChild(b);
+  });
+}
+
+function renderIssuesPanel(issues) {
+  const el = $("issues-list");
+  el.innerHTML = "";
+  if (!issues.length) {
+    el.innerHTML = `<div class="issue-card"><div class="issue-head"><span class="issue-title">Sin desviaciones críticas</span><span class="issue-badge badge-good">Óptimo</span></div><p class="issue-detail">Profundidad, ritmo y alineación dentro del rango de referencia.</p></div>`;
+    return;
+  }
+  issues.forEach((iss) => {
+    const card = document.createElement("div");
+    card.className = "issue-card";
+    const cls = iss.severity === "error" ? "badge-error" : "badge-warning";
+    card.innerHTML = `<div class="issue-head"><span class="issue-title">${iss.title_es}</span><span class="issue-badge ${cls}">${iss.severity === "error" ? "Corregir" : "Ajuste"} · ${iss.count}×</span></div><p class="issue-detail">${iss.detail_es}</p><p class="issue-cue"><strong>Cómo corregirlo:</strong> ${iss.cue_es}</p>`;
+    if (iss.timestamps?.length) {
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "btn btn-ghost btn-sm";
+      jump.style.cssText = "margin-top:4px;align-self:flex-start;";
+      jump.textContent = `Ver en ${iss.timestamps[0]} s`;
+      jump.onclick = () => {
+        const idx = state.report.frames.findIndex((f) => f.t >= iss.timestamps[0]);
+        if (idx >= 0) jumpToFrame(idx, false);
+      };
+      card.appendChild(jump);
+    }
+    el.appendChild(card);
+  });
+}
+
+function jumpToFrame(idx, autoPlay = false) {
+  if (!state.report) return;
+  state.frameIdx = Math.max(0, Math.min(state.report.frames.length - 1, idx));
+  $("timeline-slider").value = String(state.frameIdx);
+  if (state.hasVideo) videoEl.currentTime = state.report.frames[state.frameIdx].t;
+  if (autoPlay) setPlaying(true);
+  drawCurrentFrame();
+  drawCurveChart();
+}
+
+function setPlaying(flag) {
+  state.playing = flag;
+  $("btn-play").textContent = flag ? "Pausa" : "Reproducir";
+  if (state.hasVideo) {
+    if (flag) videoEl.play().catch(() => {});
+    else videoEl.pause();
+  }
+}
+
+function getDrawBox(vw, vh, sw, sh) {
+  const scale = Math.min(vw / sw, vh / sh);
+  const dw = sw * scale, dh = sh * scale;
+  return { x: (vw - dw) / 2, y: (vh - dh) / 2, w: dw, h: dh };
+}
+
+function drawIsolatedVideoFrame(pose, box, vw, vh) {
+  // 1. Dibujar fondo oscurecido, desaturado y difuminado
+  bgCanvas.width = Math.max(1, Math.round(vw));
+  bgCanvas.height = Math.max(1, Math.round(vh));
+  bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+  bgCtx.filter = "blur(9px) saturate(0.22) brightness(0.42)";
+  bgCtx.drawImage(videoEl, box.x, box.y, box.w, box.h);
+  bgCtx.filter = "none";
+  ctx.drawImage(bgCanvas, 0, 0, vw, vh);
+
+  // 2. Recortar corredor anatómico alrededor de la persona principal
+  maskCanvas.width = bgCanvas.width;
+  maskCanvas.height = bgCanvas.height;
+  maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+  maskCtx.save();
+  maskCtx.lineCap = "round";
+  maskCtx.lineJoin = "round";
+  maskCtx.strokeStyle = "#fff";
+  maskCtx.fillStyle = "#fff";
+  const ls = pose[LM.LEFT_SHOULDER], rs = pose[LM.RIGHT_SHOULDER];
+  const lh = pose[LM.LEFT_HIP], rh = pose[LM.RIGHT_HIP];
+  const torsoPx = Math.max(36, Math.hypot((0.5 * (ls[0] + rs[0]) - 0.5 * (lh[0] + rh[0])) * box.w, (0.5 * (ls[1] + rs[1]) - 0.5 * (lh[1] + rh[1])) * box.h));
+  maskCtx.filter = "blur(10px)";
+  for (const s of SKELETON_SEGMENTS) {
+    const p1 = pose[s.start], p2 = pose[s.end];
+    if ((p1[3] ?? 1) < 0.2 || (p2[3] ?? 1) < 0.2) continue;
+    maskCtx.lineWidth = Math.max(24, torsoPx * (s.group === "tronco" ? 0.52 : s.group === "muslo" || s.group === "pantorrilla" ? 0.38 : 0.30));
+    maskCtx.beginPath();
+    maskCtx.moveTo(box.x + p1[0] * box.w, box.y + p1[1] * box.h);
+    maskCtx.lineTo(box.x + p2[0] * box.w, box.y + p2[1] * box.h);
+    maskCtx.stroke();
+  }
+  const nose = pose[LM.NOSE];
+  if ((nose[3] ?? 1) >= 0.2) {
+    maskCtx.beginPath();
+    maskCtx.arc(box.x + nose[0] * box.w, box.y + nose[1] * box.h, torsoPx * 0.32, 0, Math.PI * 2);
+    maskCtx.fill();
+  }
+  maskCtx.filter = "none";
+  maskCtx.globalCompositeOperation = "source-in";
+  maskCtx.drawImage(videoEl, box.x, box.y, box.w, box.h);
+  maskCtx.restore();
+  ctx.drawImage(maskCanvas, 0, 0, vw, vh);
+}
+
+function drawSkeleton(pose, box, opts = {}) {
+  const { ghost = false, faultGroups = new Set(), showAngles = false, angles = null, exId = "squat" } = opts;
+  const pt = (i) => ({ x: box.x + pose[i][0] * box.w, y: box.y + pose[i][1] * box.h, v: pose[i][3] ?? 1 });
+  ctx.save();
+  ctx.lineCap = "round";
+  if (ghost) {
+    ctx.setLineDash([6, 6]);
+    ctx.lineWidth = 2.8;
+    ctx.strokeStyle = COLORS.ghost;
+    for (const s of SKELETON_SEGMENTS) {
+      const p1 = pt(s.start), p2 = pt(s.end);
+      if (p1.v < 0.25 || p2.v < 0.25) continue;
+      ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+  const bt = Math.max(3, Math.min(6.5, box.h * 0.011));
+  for (const s of SKELETON_SEGMENTS) {
+    const p1 = pt(s.start), p2 = pt(s.end);
+    if (p1.v < 0.25 || p2.v < 0.25) continue;
+    const col = faultGroups.has(s.group) ? COLORS.err : s.side === "left" ? COLORS.left : s.side === "right" ? COLORS.right : COLORS.center;
+    ctx.strokeStyle = "rgba(8,10,14,0.8)";
+    ctx.lineWidth = bt * s.w + 4;
+    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = bt * s.w;
+    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+  }
+  const ls = pt(LM.LEFT_SHOULDER), rs = pt(LM.RIGHT_SHOULDER), nose = pt(LM.NOSE);
+  if (ls.v >= 0.25 && rs.v >= 0.25 && nose.v >= 0.25) {
+    const mx = 0.5 * (ls.x + rs.x), my = 0.5 * (ls.y + rs.y);
+    ctx.strokeStyle = COLORS.center; ctx.lineWidth = bt * 0.85;
+    ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(nose.x, nose.y); ctx.stroke();
+    const r = Math.max(9, Math.min(26, Math.hypot(nose.x - mx, nose.y - my) * 0.42));
+    ctx.fillStyle = "rgba(12,15,20,0.45)"; ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.arc(nose.x, nose.y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  for (const j of KEY_JOINTS) {
+    const p = pt(j);
+    if (p.v < 0.25) continue;
+    const isL = [LM.LEFT_SHOULDER, LM.LEFT_ELBOW, LM.LEFT_WRIST, LM.LEFT_HIP, LM.LEFT_KNEE, LM.LEFT_ANKLE, LM.LEFT_HEEL, LM.LEFT_FOOT_INDEX].includes(j);
+    const rad = [LM.LEFT_HEEL, LM.RIGHT_HEEL, LM.LEFT_FOOT_INDEX, LM.RIGHT_FOOT_INDEX].includes(j) ? Math.max(3, bt * 0.65) : Math.max(5, bt * 1.15);
+    ctx.fillStyle = "#0b0e13"; ctx.beginPath(); ctx.arc(p.x, p.y, rad + 2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = isL ? COLORS.left : COLORS.right; ctx.beginPath(); ctx.arc(p.x, p.y, rad, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#f4f7fb"; ctx.beginPath(); ctx.arc(p.x, p.y, rad * 0.42, 0, Math.PI * 2); ctx.fill();
+  }
+  if (showAngles && angles) {
+    const useR = (pt(LM.RIGHT_HIP).v + pt(LM.RIGHT_KNEE).v) >= (pt(LM.LEFT_HIP).v + pt(LM.LEFT_KNEE).v);
+    const hip = pt(useR ? LM.RIGHT_HIP : LM.LEFT_HIP), knee = pt(useR ? LM.RIGHT_KNEE : LM.LEFT_KNEE), ankle = pt(useR ? LM.RIGHT_ANKLE : LM.LEFT_ANKLE);
+    const sh = pt(useR ? LM.RIGHT_SHOULDER : LM.LEFT_SHOULDER), el = pt(useR ? LM.RIGHT_ELBOW : LM.LEFT_ELBOW), wr = pt(useR ? LM.RIGHT_WRIST : LM.LEFT_WRIST);
+    const arc = (a, b, c, val, lbl, col) => {
+      if (a.v < 0.25 || b.v < 0.25 || c.v < 0.25) return;
+      const a1 = Math.atan2(a.y - b.y, a.x - b.x), a2 = Math.atan2(c.y - b.y, c.x - b.x);
+      let d = a2 - a1;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      const r = Math.max(18, Math.min(32, box.h * 0.052));
+      ctx.strokeStyle = col; ctx.lineWidth = 2.1;
+      ctx.beginPath(); ctx.arc(b.x, b.y, r, a1, a1 + d, d < 0); ctx.stroke();
+      const mid = a1 + d * 0.5, tx = b.x + Math.cos(mid) * (r + 28), ty = b.y + Math.sin(mid) * (r + 22);
+      const txt = `${lbl} ${Math.round(val)}°`;
+      ctx.font = '600 11px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(txt).width;
+      ctx.fillStyle = "rgba(12,15,20,0.88)"; ctx.strokeStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(tx - tw / 2 - 5, ty - 9, tw + 10, 18, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#edf1f6"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(txt, tx, ty + 0.5);
+    };
+    if (["squat", "lunge", "deadlift"].includes(exId)) {
+      arc(hip, knee, ankle, angles.knee, "Rod", faultGroups.has("pantorrilla") ? COLORS.err : COLORS.good);
+      arc(sh, hip, knee, angles.hip, "Cad", faultGroups.has("tronco") ? COLORS.err : COLORS.left);
+    } else {
+      arc(sh, el, wr, angles.elbow, "Codo", faultGroups.has("antebrazo") ? COLORS.err : COLORS.good);
+      arc(hip, sh, el, angles.shoulder, "Hom", faultGroups.has("brazo") ? COLORS.err : COLORS.right);
+    }
+  }
+  ctx.restore();
+}
+
+function drawCurrentFrame() {
+  const rect = $("stage-frame").getBoundingClientRect();
+  const vw = rect.width, vh = rect.height;
+  if (!vw || !vh) return;
+  ctx.clearRect(0, 0, vw, vh);
+  if (!state.report?.frames.length) return;
+  const rep = state.report, fd = rep.frames[state.frameIdx], ex = rep.exercise;
+  const box = getDrawBox(vw, vh, rep.meta.width || 1280, rep.meta.height || 720);
+
+  if (state.hasVideo && videoEl.readyState >= 2) {
+    if ($("opt-isolate").checked) drawIsolatedVideoFrame(fd.landmarks, box, vw, vh);
+    else { ctx.drawImage(videoEl, box.x, box.y, box.w, box.h); ctx.fillStyle = "rgba(9,12,17,0.14)"; ctx.fillRect(box.x, box.y, box.w, box.h); }
+  } else {
+    const grad = ctx.createLinearGradient(0, 0, 0, vh);
+    grad.addColorStop(0, "#10151d"); grad.addColorStop(1, "#080a0e");
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, vw, vh);
+    const fy = box.y + box.h * 0.89;
+    ctx.strokeStyle = "rgba(235,241,248,0.16)"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(box.x + box.w * 0.08, fy); ctx.lineTo(box.x + box.w * 0.92, fy); ctx.stroke();
+    ctx.fillStyle = "rgba(152,163,179,0.45)"; ctx.font = '500 11px "JetBrains Mono", monospace';
+    ctx.fillText(`VISTA ${rep.meta.view_plane.toUpperCase()} · ${ex.name_es.toUpperCase()}`, box.x + 20, fy + 20);
+  }
+
+  if ($("opt-trails").checked) {
+    const st = Math.max(0, state.frameIdx - 22);
+    ctx.save(); ctx.lineCap = "round";
+    for (const j of TRAIL_JOINTS) {
+      const isL = [LM.LEFT_KNEE, LM.LEFT_ANKLE, LM.LEFT_WRIST, LM.LEFT_ELBOW].includes(j);
+      for (let i = st + 1; i <= state.frameIdx; i++) {
+        const p0 = rep.frames[i - 1].landmarks[j], p1 = rep.frames[i].landmarks[j];
+        if ((p0[3] ?? 1) < 0.25 || (p1[3] ?? 1) < 0.25) continue;
+        const a = ((i - st) / (state.frameIdx - st + 1)) * 0.72;
+        ctx.strokeStyle = isL ? `rgba(56,189,248,${a.toFixed(2)})` : `rgba(251,146,60,${a.toFixed(2)})`;
+        ctx.lineWidth = 1.5 + a * 3;
+        ctx.beginPath(); ctx.moveTo(box.x + p0[0] * box.w, box.y + p0[1] * box.h); ctx.lineTo(box.x + p1[0] * box.w, box.y + p1[1] * box.h); ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  if ($("opt-ghost").checked && !state.hasVideo && state.demoMode !== "ideal" && state.idealRefFrames?.length) {
+    const ri = Math.min(state.idealRefFrames.length - 1, Math.round((state.frameIdx / Math.max(1, rep.frames.length - 1)) * (state.idealRefFrames.length - 1)));
+    drawSkeleton(state.idealRefFrames[ri].landmarks, box, { ghost: true });
+  }
+  if ($("opt-skeleton").checked) {
+    const faults = $("opt-color-fault").checked ? new Set(fd.fault_groups || []) : new Set();
+    drawSkeleton(fd.landmarks, box, { faultGroups: faults, showAngles: $("opt-angles").checked, angles: fd.angles, exId: ex.id });
+  }
+
+  $("hud-phase").textContent = fd.phase;
+  $("hud-rep").textContent = fd.rep ? `Rep ${fd.rep}/${rep.summary.total_reps}` : `Reps ${rep.summary.total_reps}`;
+  $("time-readout").textContent = `${fd.t.toFixed(2)} / ${rep.meta.duration_s.toFixed(2)} s`;
+  const prim = fd.angles[ex.primary_angle] ?? ex.ideal_start_angle;
+  const span = ex.ideal_peak_angle - ex.ideal_start_angle;
+  const prog = Math.abs(span) < 1e-4 ? 0 : Math.max(0, Math.min(1, (prim - ex.ideal_start_angle) / span));
+  $("depth-fill").style.height = `${Math.round(prog * 100)}%`;
+  $("depth-fill").style.background = prog >= 0.85 ? COLORS.good : prog >= 0.55 ? COLORS.warn : COLORS.left;
+  $("depth-live-label").textContent = `${Math.round(prog * 100)}%`;
+}
+
+function drawCurveChart() {
+  if (!state.report) return;
+  const w = curveCanvas.parentElement.getBoundingClientRect().width, h = 185;
+  if (w < 80) return;
+  cctx.clearRect(0, 0, w, h);
+  const pad = { l: 42, r: 16, t: 16, b: 28 }, pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const ideal = state.report.curves.ideal_primary, actual = state.report.curves.actual_primary;
+  const all = [...ideal, ...actual];
+  const mn = Math.floor((Math.min(...all) - 10) / 10) * 10, mx = Math.ceil((Math.max(...all) + 10) / 10) * 10;
+  const ry = Math.max(20, mx - mn);
+  const xOf = (i) => pad.l + (i / (ideal.length - 1)) * pw;
+  const yOf = (v) => pad.t + ph - ((v - mn) / ry) * ph;
+
+  cctx.strokeStyle = "rgba(235,241,248,0.08)"; cctx.fillStyle = "#6c7788"; cctx.font = '10.5px "JetBrains Mono", monospace';
+  cctx.textAlign = "right"; cctx.textBaseline = "middle";
+  for (let k = 0; k <= 4; k++) { const v = mn + (ry * k) / 4; const y = yOf(v); cctx.beginPath(); cctx.moveTo(pad.l, y); cctx.lineTo(w - pad.r, y); cctx.stroke(); cctx.fillText(`${Math.round(v)}°`, pad.l - 6, y); }
+  cctx.textBaseline = "top";
+  cctx.textAlign = "left";
+  cctx.fillText("0% Inicio", pad.l, h - 18);
+  cctx.textAlign = "center";
+  cctx.fillText("50% Fondo/Pico", xOf(25), h - 18);
+  cctx.textAlign = "right";
+  cctx.fillText("100% Retorno", w - pad.r, h - 18);
+  cctx.save(); cctx.setLineDash([5, 5]); cctx.strokeStyle = "rgba(237,241,246,0.62)"; cctx.lineWidth = 1.8;
+  cctx.beginPath(); ideal.forEach((v, i) => (i ? cctx.lineTo(xOf(i), yOf(v)) : cctx.moveTo(xOf(i), yOf(v)))); cctx.stroke(); cctx.restore();
+  cctx.strokeStyle = COLORS.left; cctx.lineWidth = 2.4;
+  cctx.beginPath(); actual.forEach((v, i) => (i ? cctx.lineTo(xOf(i), yOf(v)) : cctx.moveTo(xOf(i), yOf(v)))); cctx.stroke();
+  const fd = state.report.frames[state.frameIdx];
+  const rep = state.report.reps.find((r) => r.rep === fd.rep);
+  if (rep) {
+    const cx = pad.l + Math.max(0, Math.min(1, (state.frameIdx - rep.start_idx) / Math.max(1, rep.end_idx - rep.start_idx))) * pw;
+    cctx.strokeStyle = "rgba(251,146,60,0.75)"; cctx.lineWidth = 1.2; cctx.beginPath(); cctx.moveTo(cx, pad.t); cctx.lineTo(cx, pad.t + ph); cctx.stroke();
+  }
+}
+
+// ---------- MediaPipe Pose Landmarker 100% en el navegador ----------
+async function getLandmarker(modelKey) {
+  if (state.landmarkerCache[modelKey]) return state.landmarkerCache[modelKey];
+  const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs");
+  const fileset = await vision.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm");
+  const url = MODEL_URLS[modelKey] || MODEL_URLS.full;
+  let lm;
+  try {
+    lm = await vision.PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: url, delegate: "GPU" },
+      runningMode: "VIDEO",
+      numPoses: 5,
+      minPoseDetectionConfidence: 0.45,
+      minPosePresenceConfidence: 0.45,
+      minTrackingConfidence: 0.45,
+    });
+  } catch {
+    lm = await vision.PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: url, delegate: "CPU" },
+      runningMode: "VIDEO",
+      numPoses: 5,
+      minPoseDetectionConfidence: 0.45,
+      minPosePresenceConfidence: 0.45,
+      minTrackingConfidence: 0.45,
+    });
+  }
+  state.landmarkerCache[modelKey] = lm;
+  return lm;
+}
+
+function seekVideo(v, t) {
+  return new Promise((resolve, reject) => {
+    const onSeek = () => { cleanup(); resolve(); };
+    const onErr = () => { cleanup(); reject(new Error("No se pudo leer el fotograma del vídeo.")); };
+    const cleanup = () => { v.removeEventListener("seeked", onSeek); v.removeEventListener("error", onErr); };
+    v.addEventListener("seeked", onSeek, { once: true });
+    v.addEventListener("error", onErr, { once: true });
+    v.currentTime = Math.max(0, Math.min(v.duration || t, t));
+  });
+}
+
+function reanalyzeCurrentVideo(exerciseId) {
+  if (!state.rawPoses) return;
+  const rep = analyzePoseSequence(state.rawPoses, state.rawTimestamps, state.rawFps, exerciseId, state.rawMeta);
+  applyReport(rep, false);
+}
+
+async function processVideoInBrowser(file) {
+  if (!file) return;
+  state.cancelProc = false;
+  $("loading-overlay").hidden = false;
+  $("loading-bar").style.width = "4%";
+  $("loading-title").textContent = `Cargando MediaPipe (${$("model-select").value})...`;
+  $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché de tu navegador. Tu vídeo NO sale de tu equipo.";
+
+  const objUrl = URL.createObjectURL(file);
+  const probe = document.createElement("video");
+  probe.muted = true;
+  probe.playsInline = true;
+  probe.src = objUrl;
+
+  try {
+    await new Promise((res, rej) => {
+      probe.onloadedmetadata = res;
+      probe.onerror = () => rej(new Error("Formato de vídeo no soportado por el navegador. Prueba MP4 (H.264) o WebM."));
+    });
+    const landmarker = await getLandmarker($("model-select").value);
+    const dur = probe.duration;
+    if (!dur || !isFinite(dur)) throw new Error("Duración del vídeo inválida.");
+    // Muestrear a ~20 fps (máx 45s / 900 frames para ir rápido y fluido en móvil y PC)
+    const sampleFps = dur > 30 ? 15 : 20;
+    const maxDur = Math.min(dur, 45);
+    const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
+    const candsPerFrame = [];
+    const allTs = [];
+    let lastMs = -1;
+
+    $("loading-title").textContent = `Analizando «${file.name}»...`;
+    for (let i = 0; i < totalSteps; i++) {
+      if (state.cancelProc) throw new Error("Análisis cancelado.");
+      const t = i / sampleFps;
+      await seekVideo(probe, t);
+      const tsMs = Math.max(lastMs + 1, Math.round(t * 1000));
+      lastMs = tsMs;
+      const result = landmarker.detectForVideo(probe, tsMs);
+      const cands = (result.landmarks || []).map((lms) => lms.map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
+      candsPerFrame.push(cands);
+      allTs.push(t);
+      const pct = Math.round(((i + 1) / totalSteps) * 100);
+      $("loading-bar").style.width = `${pct}%`;
+      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · Detectando personas y aislando al atleta principal`;
+    }
+
+    const { isolated, stats } = selectPrimarySubject(candsPerFrame);
+    const detRaw = isolated.filter(Boolean).length;
+    const filled = interpolateMissing(isolated, 8);
+    const smoother = new PoseSmoother(1.8, 0.055, 1.0, 0.25);
+    const poses = [], timestamps = [];
+    filled.forEach((p, idx) => {
+      if (!p) return;
+      poses.push(smoother.smooth(p, allTs[idx]));
+      timestamps.push(allTs[idx]);
+    });
+
+    if (poses.length < 4) {
+      throw new Error("No se detectó suficientemente a la persona principal. Prueba con cuerpo completo visible y buena luz.");
+    }
+
+    if (state.videoObjectUrl) URL.revokeObjectURL(state.videoObjectUrl);
+    state.videoObjectUrl = objUrl;
+    state.hasVideo = true;
+    videoEl.src = objUrl;
+    videoEl.playbackRate = state.speed;
+    videoEl.load();
+
+    state.rawPoses = poses;
+    state.rawTimestamps = timestamps;
+    state.rawFps = sampleFps;
+    state.rawMeta = {
+      filename: file.name,
+      width: probe.videoWidth || 1280,
+      height: probe.videoHeight || 720,
+      detection_rate: Math.round((detRaw / totalSteps) * 1000) / 10,
+      isolation: stats,
+      is_demo: false,
+    };
+
+    $("demo-segmented").hidden = true;
+    $("btn-record-webm").hidden = false;
+
+    const exChoice = $("exercise-select").value;
+    const rep = analyzePoseSequence(poses, timestamps, sampleFps, exChoice, state.rawMeta);
+    applyReport(rep, false);
+    setPlaying(true);
+    const isoMsg = stats.distractor_people_count > 0 ? ` · ${stats.distractor_people_count} persona(s) de fondo filtradas` : "";
+    showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}`, 5000);
+  } catch (err) {
+    if (err.message !== "Análisis cancelado.") showToast(err.message, 6000);
+    if (!state.hasVideo) URL.revokeObjectURL(objUrl);
+  } finally {
+    $("loading-overlay").hidden = true;
+  }
+}
+
+async function exportAnnotatedWebM() {
+  if (!state.hasVideo || !state.report?.frames.length) return;
+  if (!canvas.captureStream || typeof MediaRecorder === "undefined") {
+    showToast("Tu navegador no soporta exportación WebM directa.");
+    return;
+  }
+  const btn = $("btn-record-webm");
+  btn.disabled = true;
+  btn.textContent = "Grabando...";
+  setPlaying(false);
+  const fps = Math.min(30, state.report.meta.fps || 20);
+  const stream = canvas.captureStream(fps);
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm";
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3_500_000 });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+  rec.onstop = () => {
+    const blob = new Blob(chunks, { type: "video/webm" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kinetika_${state.report.exercise.id}_anotado.webm`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    btn.disabled = false;
+    btn.textContent = "Exportar vídeo WebM";
+    showToast("Vídeo anotado WebM descargado.");
+  };
+  rec.start();
+  for (let i = 0; i < state.report.frames.length; i++) {
+    state.frameIdx = i;
+    await seekVideo(videoEl, state.report.frames[i].t);
+    drawCurrentFrame();
+    await new Promise((r) => setTimeout(r, Math.max(20, 1000 / fps)));
+  }
+  rec.stop();
+}
+
+function tick(ts) {
+  if (!state.lastRafTs) state.lastRafTs = ts;
+  const dt = Math.min(0.1, (ts - state.lastRafTs) / 1000);
+  state.lastRafTs = ts;
+  if (state.report?.frames.length > 1) {
+    if (state.hasVideo && videoEl.readyState >= 2) {
+      if (!videoEl.paused) {
+        const curT = videoEl.currentTime;
+        const frames = state.report.frames;
+        let lo = 0, hi = frames.length - 1;
+        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (frames[m].t <= curT) lo = m; else hi = m - 1; }
+        state.frameIdx = lo;
+        $("timeline-slider").value = String(lo);
+      }
+      drawCurrentFrame();
+      drawCurveChart();
+    } else if (state.playing) {
+      state.accumS += dt * state.speed;
+      const step = 1 / (state.report.meta.fps || 25);
+      if (state.accumS >= step) {
+        const adv = Math.floor(state.accumS / step);
+        state.accumS -= adv * step;
+        state.frameIdx = (state.frameIdx + adv) % state.report.frames.length;
+        $("timeline-slider").value = String(state.frameIdx);
+        drawCurrentFrame();
+        drawCurveChart();
+      }
+    }
+  }
+  requestAnimationFrame(tick);
+}
+
+// Eventos
+$("btn-upload-trigger").onclick = () => $("video-file-input").click();
+$("video-file-input").onchange = (e) => { if (e.target.files?.[0]) processVideoInBrowser(e.target.files[0]); e.target.value = ""; };
+$("btn-cancel-proc").onclick = () => { state.cancelProc = true; };
+$("btn-record-webm").onclick = exportAnnotatedWebM;
+$("exercise-select").onchange = (e) => {
+  if (state.rawPoses) reanalyzeCurrentVideo(e.target.value);
+  else if (e.target.value !== "auto") loadDemo(e.target.value, state.demoMode);
+};
+$("btn-demo-ideal").onclick = () => loadDemo(state.currentExercise, "ideal");
+$("btn-demo-fault").onclick = () => loadDemo(state.currentExercise, "fault");
+$("btn-demo-fatigue").onclick = () => loadDemo(state.currentExercise, "fatigue");
+$("btn-play").onclick = () => setPlaying(!state.playing);
+$("btn-prev-frame").onclick = () => { setPlaying(false); jumpToFrame(state.frameIdx - 1); };
+$("btn-next-frame").onclick = () => { setPlaying(false); jumpToFrame(state.frameIdx + 1); };
+$("timeline-slider").oninput = (e) => { setPlaying(false); jumpToFrame(Number(e.target.value)); };
+document.querySelectorAll(".speed-btn").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll(".speed-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.speed = Number(b.dataset.speed);
+    videoEl.playbackRate = state.speed;
+  };
+});
+["opt-isolate", "opt-skeleton", "opt-trails", "opt-angles", "opt-ghost", "opt-color-fault"].forEach((id) => { $(id).onchange = drawCurrentFrame; });
+document.querySelectorAll(".tab-btn").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll(".tab-btn").forEach((x) => x.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    b.classList.add("active");
+    $(`tab-${b.dataset.tab}`).classList.add("active");
+  };
+});
+$("btn-snapshot").onclick = () => { const a = document.createElement("a"); a.download = `kinetika_pose_${state.frameIdx}.png`; a.href = canvas.toDataURL("image/png"); a.click(); };
+$("btn-export-json").onclick = () => {
+  if (!state.report) return;
+  const blob = new Blob([JSON.stringify(state.report, null, 2)], { type: "application/json" });
+  const u = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = u; a.download = `kinetika_${state.report.exercise.id}.json`; a.click(); URL.revokeObjectURL(u);
+};
+$("btn-export-md").onclick = () => {
+  if (!state.report) return;
+  const blob = new Blob([renderMarkdownSummary(state.report)], { type: "text/markdown;charset=utf-8" });
+  const u = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = u; a.download = `informe_${state.report.exercise.id}.md`; a.click(); URL.revokeObjectURL(u);
+};
+const stage = $("stage-frame");
+["dragenter", "dragover"].forEach((ev) => stage.addEventListener(ev, (e) => { e.preventDefault(); stage.classList.add("dragover"); $("dropzone-overlay").hidden = false; }));
+["dragleave", "drop"].forEach((ev) => stage.addEventListener(ev, (e) => { e.preventDefault(); stage.classList.remove("dragover"); $("dropzone-overlay").hidden = true; }));
+stage.addEventListener("drop", (e) => { const f = e.dataTransfer?.files?.[0]; if (f) processVideoInBrowser(f); });
+window.addEventListener("keydown", (e) => {
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (e.code === "Space") { e.preventDefault(); setPlaying(!state.playing); }
+  else if (e.code === "ArrowLeft") { e.preventDefault(); setPlaying(false); jumpToFrame(state.frameIdx - 1); }
+  else if (e.code === "ArrowRight") { e.preventDefault(); setPlaying(false); jumpToFrame(state.frameIdx + 1); }
+});
+window.addEventListener("resize", resizeCanvases);
+resizeCanvases();
+loadDemo("squat", "ideal");
+requestAnimationFrame(tick);

@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kinétika — Estimación de Pose y Análisis Biomecánico</title>
+  <meta name="description" content="Analiza vídeos de gimnasio directamente en tu navegador: aísla a la persona principal, detecta el ejercicio, estima la pose con esqueleto superpuesto, mide profundidad y calcula el RIR aproximado al fallo." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='6' fill='%230c0f14'/%3E%3Ccircle cx='14' cy='6' r='2.8' fill='%2338bdf8'/%3E%3Cpath d='M14 9.5v8M14 12l-5 3M14 12l5-2M14 17.5l-4 6M14 17.5l4.5 6' stroke='%23edf1f6' stroke-width='2.1' stroke-linecap='round' fill='none'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+        <circle cx="14" cy="5.5" r="2.7" />
+        <path d="M14 9v8.5M14 11.5l-5.5 3.5M14 11.5l5.5-2.5M14 17.5l-4.5 6.5M14 17.5l5 6.5" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <div>
+        <h1>Kinétika</h1>
+        <span class="brand-sub">100% en tu navegador · Privado (el vídeo no se sube a ningún servidor)</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <label class="select-group" for="exercise-select">
+        <span>Ejercicio</span>
+        <select id="exercise-select">
+          <option value="auto">Auto-detectar</option>
+          <option value="squat">Sentadilla</option>
+          <option value="deadlift">Peso muerto</option>
+          <option value="bicep_curl">Curl de bíceps</option>
+          <option value="pushup">Flexiones</option>
+          <option value="overhead_press">Press militar</option>
+          <option value="lunge">Zancada</option>
+          <option value="lateral_raise">Elevaciones laterales</option>
+          <option value="bench_press">Press de banca</option>
+          <option value="row">Remo</option>
+          <option value="pullup">Dominadas / Jalón</option>
+        </select>
+      </label>
+
+      <label class="select-group" for="model-select">
+        <span>Precisión</span>
+        <select id="model-select">
+          <option value="full" selected>MediaPipe Full</option>
+          <option value="heavy">MediaPipe Heavy</option>
+          <option value="lite">MediaPipe Lite (rápido)</option>
+        </select>
+      </label>
+
+      <button id="btn-upload-trigger" class="btn btn-primary" type="button">
+        Subir vídeo
+      </button>
+      <input id="video-file-input" type="file" accept="video/*" hidden />
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="stage-column">
+      <div class="mode-strip">
+        <div class="source-status">
+          <span id="source-badge" class="status-tag status-demo">Simulación de ejemplo</span>
+          <span id="source-filename" class="source-name">Sentadilla · Referencia técnica</span>
+        </div>
+
+        <div class="demo-controls">
+          <div id="demo-segmented" class="segmented" role="group" aria-label="Modo de simulación">
+            <button id="btn-demo-ideal" class="seg-btn active" type="button">Forma ideal</button>
+            <button id="btn-demo-fault" class="seg-btn" type="button">Con errores</button>
+            <button id="btn-demo-fatigue" class="seg-btn" type="button">Serie al fallo</button>
+          </div>
+          <button id="btn-record-webm" class="btn btn-ghost btn-sm" type="button" hidden>
+            Exportar vídeo WebM
+          </button>
+        </div>
+      </div>
+
+      <div id="stage-frame" class="stage-frame">
+        <div id="dropzone-overlay" class="dropzone-overlay" hidden>
+          <div class="dropzone-box">
+            <strong>Suelta tu vídeo aquí</strong>
+            <span>MP4, MOV o WebM · Procesamiento local en tu navegador (máxima privacidad)</span>
+          </div>
+        </div>
+
+        <div id="loading-overlay" class="loading-overlay" hidden>
+          <div class="spinner"></div>
+          <strong id="loading-title">Cargando MediaPipe Pose...</strong>
+          <span id="loading-sub">Aislando persona principal y analizando repeticiones</span>
+          <div style="width:240px;height:6px;background:var(--surface-3);border-radius:99px;overflow:hidden;margin-top:6px;">
+            <div id="loading-bar" style="width:0%;height:100%;background:var(--left);transition:width 120ms linear;"></div>
+          </div>
+          <button id="btn-cancel-proc" class="btn btn-ghost btn-sm" type="button" style="margin-top:8px;">Cancelar</button>
+        </div>
+
+        <video id="source-video" playsinline muted loop crossorigin="anonymous" hidden></video>
+        <canvas id="pose-canvas" width="960" height="540" aria-label="Visor de pose estimada con esqueleto"></canvas>
+
+        <div class="stage-hud-top">
+          <div class="hud-pill">
+            <span id="hud-phase">Preparación</span>
+            <span class="hud-sep">·</span>
+            <span id="hud-rep">Rep 0/0</span>
+          </div>
+          <div class="hud-legend">
+            <span class="dot dot-left"></span>Izq
+            <span class="dot dot-right"></span>Der
+            <span class="dot dot-err"></span>Alerta
+          </div>
+        </div>
+
+        <div class="depth-meter" aria-hidden="true">
+          <div class="depth-track">
+            <div id="depth-fill" class="depth-fill"></div>
+          </div>
+          <span id="depth-live-label" class="depth-label">0%</span>
+        </div>
+      </div>
+
+      <div class="transport-bar">
+        <div class="transport-left">
+          <button id="btn-prev-frame" class="icon-btn" type="button" title="Fotograma anterior (←)">‹</button>
+          <button id="btn-play" class="btn btn-play" type="button">Pausa</button>
+          <button id="btn-next-frame" class="icon-btn" type="button" title="Fotograma siguiente (→)">›</button>
+          <span id="time-readout" class="mono time-readout">0.00 / 0.00 s</span>
+        </div>
+
+        <input id="timeline-slider" class="timeline-slider" type="range" min="0" max="100" value="0" aria-label="Línea de tiempo" />
+
+        <div class="transport-right">
+          <div class="segmented" role="group" aria-label="Velocidad de reproducción">
+            <button class="seg-btn speed-btn" data-speed="0.25" type="button">0.25×</button>
+            <button class="seg-btn speed-btn" data-speed="0.5" type="button">0.5×</button>
+            <button class="seg-btn speed-btn active" data-speed="1" type="button">1×</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="overlay-toolbar">
+        <label class="toggle-chip"><input id="opt-isolate" type="checkbox" checked /> Aislar persona principal</label>
+        <label class="toggle-chip"><input id="opt-skeleton" type="checkbox" checked /> Esqueleto</label>
+        <label class="toggle-chip"><input id="opt-trails" type="checkbox" checked /> Estela piernas/brazos</label>
+        <label class="toggle-chip"><input id="opt-angles" type="checkbox" checked /> Ángulos</label>
+        <label class="toggle-chip"><input id="opt-ghost" type="checkbox" checked /> Fantasma ideal</label>
+        <label class="toggle-chip"><input id="opt-color-fault" type="checkbox" checked /> Alertas</label>
+        <div class="toolbar-spacer"></div>
+        <button id="btn-snapshot" class="btn btn-ghost btn-sm" type="button">Captura PNG</button>
+        <button id="btn-export-json" class="btn btn-ghost btn-sm" type="button">JSON</button>
+        <button id="btn-export-md" class="btn btn-ghost btn-sm" type="button">Informe MD</button>
+      </div>
+
+      <article class="panel curve-panel">
+        <div class="panel-head">
+          <div>
+            <h2 id="curve-title">Comparación de recorrido frente a la forma ideal</h2>
+            <p class="panel-sub">Ángulo principal normalizado por fase de la repetición (0% inicio → 50% fondo/pico → 100% retorno)</p>
+          </div>
+          <div class="curve-legend">
+            <span><i class="swatch swatch-actual"></i>Ejecución</span>
+            <span><i class="swatch swatch-ideal"></i>Referencia ideal</span>
+            <span id="curve-match-chip" class="mono metric-chip">Coincidencia --%</span>
+          </div>
+        </div>
+        <div class="curve-wrap">
+          <canvas id="curve-canvas" width="840" height="190"></canvas>
+        </div>
+      </article>
+    </section>
+
+    <aside class="analysis-column">
+      <div class="verdict-card">
+        <div class="score-ring-wrap">
+          <svg class="score-ring" viewBox="0 0 88 88">
+            <circle class="ring-bg" cx="44" cy="44" r="37" />
+            <circle id="score-ring-fg" class="ring-fg" cx="44" cy="44" r="37" stroke-dasharray="232.48" stroke-dashoffset="30" />
+          </svg>
+          <div class="score-center">
+            <strong id="metric-score" class="mono">--</strong>
+            <span>/100</span>
+          </div>
+        </div>
+        <div class="verdict-info">
+          <span id="verdict-label" class="verdict-label">Analizando...</span>
+          <h2 id="exercise-heading">Sentadilla</h2>
+          <p id="exercise-desc" class="verdict-desc">Evalúa profundidad, inclinación de tronco y ritmo.</p>
+          <div id="detect-reasons" class="detect-meta"></div>
+          <div id="candidate-pills" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;"></div>
+        </div>
+      </div>
+
+      <div id="rir-card" class="rir-card">
+        <div>
+          <span class="kpi-label">Cercanía al fallo muscular (RIR est.)</span>
+          <strong id="metric-rir" class="mono rir-value">--</strong>
+        </div>
+        <div class="rir-right">
+          <span id="metric-rir-conf" class="issue-badge badge-good">Conf. --</span>
+          <span id="metric-vloss" class="kpi-sub mono">Vel. --%</span>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi">
+          <span class="kpi-label">Repeticiones</span>
+          <strong id="metric-reps" class="mono kpi-value">--</strong>
+          <span id="metric-reps-sub" class="kpi-sub">válidas / totales</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Profundidad / ROM</span>
+          <strong id="metric-depth" class="mono kpi-value">--</strong>
+          <span id="metric-rom-sub" class="kpi-sub">--° de recorrido</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Ritmo (Exc / Conc)</span>
+          <strong id="metric-tempo" class="mono kpi-value">--</strong>
+          <span class="kpi-sub">segundos por fase</span>
+        </div>
+        <div class="kpi">
+          <span class="kpi-label">Simetría Izq / Der</span>
+          <strong id="metric-sym" class="mono kpi-value">--</strong>
+          <span id="metric-sym-sub" class="kpi-sub">según plano de vista</span>
+        </div>
+      </div>
+
+      <div class="tab-bar tab-bar-4" role="tablist">
+        <button class="tab-btn active" data-tab="muscles" type="button">Músculos</button>
+        <button class="tab-btn" data-tab="fatigue" type="button">Fallo / RIR</button>
+        <button class="tab-btn" data-tab="reps" type="button">Reps</button>
+        <button class="tab-btn" data-tab="issues" type="button">Correcciones</button>
+      </div>
+
+      <div id="tab-muscles" class="tab-panel active">
+        <div class="muscle-svg-grid">
+          <figure class="body-figure">
+            <figcaption>Frontal</figcaption>
+            <svg viewBox="0 0 140 280" class="body-svg">
+              <circle cx="70" cy="24" r="15" class="body-base" />
+              <rect x="63" y="38" width="14" height="14" rx="4" class="body-base" />
+              <path data-muscle="traps" d="M47 52 L63 44 L77 44 L93 52 L88 60 L52 60 Z" class="muscle-region" />
+              <path data-muscle="front_delt" d="M35 58 Q40 50 50 54 L49 74 Q37 74 35 66 Z M105 58 Q100 50 90 54 L91 74 Q103 74 105 66 Z" class="muscle-region" />
+              <path data-muscle="side_delt" d="M31 64 Q33 55 39 58 L38 78 Q30 76 31 64 Z M109 64 Q107 55 101 58 L102 78 Q110 76 109 64 Z" class="muscle-region" />
+              <path data-muscle="chest" d="M50 58 L69 58 L68 86 L49 84 Q47 70 50 58 Z M90 58 L71 58 L72 86 L91 84 Q93 70 90 58 Z" class="muscle-region" />
+              <path data-muscle="biceps" d="M33 78 L45 78 L43 114 L31 112 Z M107 78 L95 78 L97 114 L109 112 Z" class="muscle-region" />
+              <path data-muscle="forearms" d="M29 116 L41 116 L36 154 L26 152 Z M111 116 L99 116 L104 154 L114 152 Z" class="muscle-region" />
+              <path data-muscle="core" d="M52 88 L88 88 L86 138 L54 138 Z" class="muscle-region" />
+              <path d="M51 139 L89 139 L94 155 L46 155 Z" class="body-base" />
+              <path data-muscle="quads" d="M46 156 L68 156 L66 212 L48 212 Z M94 156 L72 156 L74 212 L92 212 Z" class="muscle-region" />
+              <path data-muscle="calves" d="M49 218 L64 218 L62 260 L51 260 Z M91 218 L76 218 L78 260 L89 260 Z" class="muscle-region" />
+              <rect x="46" y="261" width="18" height="8" rx="4" class="body-base" />
+              <rect x="76" y="261" width="18" height="8" rx="4" class="body-base" />
+            </svg>
+          </figure>
+          <figure class="body-figure">
+            <figcaption>Posterior</figcaption>
+            <svg viewBox="0 0 140 280" class="body-svg">
+              <circle cx="70" cy="24" r="15" class="body-base" />
+              <rect x="63" y="38" width="14" height="14" rx="4" class="body-base" />
+              <path data-muscle="traps" d="M46 52 L70 43 L94 52 L84 72 L56 72 Z" class="muscle-region" />
+              <path data-muscle="rear_delt" d="M33 58 Q40 50 49 56 L47 75 Q35 76 33 66 Z M107 58 Q100 50 91 56 L93 75 Q105 76 107 66 Z" class="muscle-region" />
+              <path data-muscle="upper_back" d="M52 64 L88 64 L84 96 L56 96 Z" class="muscle-region" />
+              <path data-muscle="lats" d="M47 74 L56 78 L58 118 L48 110 Z M93 74 L84 78 L82 118 L92 110 Z" class="muscle-region" />
+              <path data-muscle="lower_back" d="M56 99 L84 99 L83 136 L57 136 Z" class="muscle-region" />
+              <path data-muscle="triceps" d="M32 78 L45 78 L43 114 L30 112 Z M108 78 L95 78 L97 114 L110 112 Z" class="muscle-region" />
+              <path data-muscle="forearms" d="M29 116 L41 116 L36 154 L26 152 Z M111 116 L99 116 L104 154 L114 152 Z" class="muscle-region" />
+              <path data-muscle="glutes" d="M46 138 L70 138 L69 166 L46 164 Z M94 138 L70 138 L71 166 L94 164 Z" class="muscle-region" />
+              <path data-muscle="hamstrings" d="M47 167 L67 167 L65 213 L49 213 Z M93 167 L73 167 L75 213 L91 213 Z" class="muscle-region" />
+              <path data-muscle="calves" d="M49 218 L65 218 L62 260 L51 260 Z M91 218 L75 218 L78 260 L89 260 Z" class="muscle-region" />
+              <rect x="46" y="261" width="18" height="8" rx="4" class="body-base" />
+              <rect x="76" y="261" width="18" height="8" rx="4" class="body-base" />
+            </svg>
+          </figure>
+        </div>
+        <div id="muscle-list" class="muscle-list"></div>
+        <p id="disclaimer-text" class="disclaimer"></p>
+      </div>
+
+      <div id="tab-fatigue" class="tab-panel">
+        <p id="fatigue-explanation" class="tab-hint"></p>
+        <div id="fatigue-metrics-row" class="fatigue-mini-grid"></div>
+        <div id="fatigue-list" class="muscle-list"></div>
+        <p id="fatigue-disclaimer" class="disclaimer"></p>
+      </div>
+
+      <div id="tab-reps" class="tab-panel">
+        <p class="tab-hint">Pulsa en cualquier repetición para saltar directamente a su inicio en el vídeo.</p>
+        <div id="reps-list" class="reps-list"></div>
+      </div>
+
+      <div id="tab-issues" class="tab-panel">
+        <div id="issues-list" class="issues-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
