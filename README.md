@@ -2,6 +2,12 @@
 
 Sistema completo para analizar vídeos de ejercicios de gimnasio: detecta automáticamente las 33 articulaciones corporales con **MediaPipe Pose Landmarker**, dibuja un **esqueleto de palitos** diferenciado (brazos, antebrazos, muslos, pantorrillas, pies, tronco y cabeza), traza **estelas de movimiento**, mide ángulos articulares y compara la ejecución frente a una **referencia técnica ideal**.
 
+## Demo en vivo (GitHub Pages)
+
+**[Abrir Kinétika en el navegador → https://julianbasb.github.io/kinetika/](https://julianbasb.github.io/kinetika/)**
+
+Funciona 100% en tu navegador (desde [`docs/`](docs/)): tu vídeo nunca sale de tu dispositivo, aísla a la persona principal, auto-detecta el ejercicio y estima el RIR aproximado al fallo.
+
 ## Estructura del proyecto
 
 ```
