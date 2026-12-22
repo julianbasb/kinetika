@@ -1,6 +1,6 @@
 import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
-  selectPrimarySubject, interpolateMissing, analyzePoseSequence,
+  selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary,
 } from "./engine.js";
 
@@ -121,12 +121,14 @@ function applyReport(report, isDemo = false) {
   const ex = report.exercise, sm = report.summary, meta = report.meta, ft = report.fatigue || {};
   const iso = meta.isolation || null;
   const badge = $("source-badge");
+  const ref = meta.refinement || null;
   if (isDemo || meta.is_demo) {
     badge.textContent = "Simulación de ejemplo";
     badge.className = "status-tag status-demo";
   } else {
     const extraIso = iso && iso.distractor_people_count > 0 ? ` · ${iso.distractor_people_count} fondo desc.` : "";
-    badge.textContent = `Sujeto aislado · ${meta.detection_rate ?? 100}% tracking${extraIso}`;
+    const extraRef = ref && ref.reconstructed_frames > 0 ? ` · ${ref.reconstructed_frames} fr. est.` : "";
+    badge.textContent = `Sujeto aislado · ${meta.detection_rate ?? 100}% tracking${extraIso}${extraRef}`;
     badge.className = "status-tag status-live";
   }
   $("source-filename").textContent = `${ex.name_es} · ${meta.filename} (${meta.duration_s}s, vista ${meta.view_plane})`;
@@ -182,7 +184,10 @@ function applyReport(report, isDemo = false) {
   $("metric-sym-sub").textContent = sm.symmetry_pct !== null && sm.symmetry_pct !== undefined ? "simetría bilateral" : "vista lateral (1 plano)";
 
   $("curve-title").textContent = `${ex.primary_label_es} frente a la referencia ideal`;
-  $("curve-match-chip").textContent = `Coincidencia ${Math.round(sm.curve_match_pct)}% · RMSE ${sm.rmse_deg}°`;
+  const consSuffix = sm.total_reps >= 2 && sm.best_rep_num !== null && sm.consistency_pct !== null
+    ? ` · Consist. vs #${sm.best_rep_num}: ${Math.round(sm.consistency_pct)}%`
+    : "";
+  $("curve-match-chip").textContent = `Coinc. ${Math.round(sm.curve_match_pct)}% · RMSE ${sm.rmse_deg}°${consSuffix}`;
 
   const slider = $("timeline-slider");
   slider.min = "0";
@@ -226,9 +231,10 @@ function renderFatiguePanel(ft) {
   (ft.per_rep_fatigue || []).forEach((p) => {
     const col = p.estimated_rir <= 1.0 ? COLORS.err : p.estimated_rir <= 2.3 ? COLORS.warn : COLORS.good;
     const pct = Math.max(8, Math.min(100, Math.round(p.grind_score)));
+    const linPart = p.lin_vel_torso_s ? ` · ${p.lin_vel_torso_s} t/s` : "";
     const row = document.createElement("div");
     row.className = "muscle-row";
-    row.innerHTML = `<div class="muscle-name">Rep #${p.rep}<small>${p.con_vel_deg_s}°/s · -${Math.round(p.velocity_loss_pct)}%</small></div><div class="bar-bg"><div class="bar-fg" style="width:${pct}%;background:${col}"></div></div><span class="mono" style="text-align:right;color:${col}">RIR ${p.estimated_rir}</span>`;
+    row.innerHTML = `<div class="muscle-name">Rep #${p.rep}<small>${p.con_vel_deg_s}°/s${linPart} · -${Math.round(p.velocity_loss_pct)}%</small></div><div class="bar-bg"><div class="bar-fg" style="width:${pct}%;background:${col}"></div></div><span class="mono" style="text-align:right;color:${col}">RIR ${p.estimated_rir}</span>`;
     list.appendChild(row);
   });
 }
@@ -350,7 +356,11 @@ function drawIsolatedVideoFrame(pose, box, vw, vh) {
 }
 
 function drawSkeleton(pose, box, opts = {}) {
-  const { ghost = false, faultGroups = new Set(), showAngles = false, angles = null, exId = "squat" } = opts;
+  const {
+    ghost = false, faultGroups = new Set(), showAngles = false,
+    angles = null, exId = "squat", reconstructedJoints = [],
+  } = opts;
+  const reconSet = new Set(reconstructedJoints || []);
   const pt = (i) => ({ x: box.x + pose[i][0] * box.w, y: box.y + pose[i][1] * box.h, v: pose[i][3] ?? 1 });
   ctx.save();
   ctx.lineCap = "round";
@@ -371,13 +381,16 @@ function drawSkeleton(pose, box, opts = {}) {
     const p1 = pt(s.start), p2 = pt(s.end);
     if (p1.v < 0.25 || p2.v < 0.25) continue;
     const col = faultGroups.has(s.group) ? COLORS.err : s.side === "left" ? COLORS.left : s.side === "right" ? COLORS.right : COLORS.center;
-    ctx.strokeStyle = "rgba(8,10,14,0.8)";
-    ctx.lineWidth = bt * s.w + 4;
+    const isEst = reconSet.has(s.start) || reconSet.has(s.end);
+    ctx.setLineDash(isEst ? [7, 5] : []);
+    ctx.strokeStyle = isEst ? "rgba(8,10,14,0.62)" : "rgba(8,10,14,0.8)";
+    ctx.lineWidth = bt * s.w * (isEst ? 0.85 : 1) + 3;
     ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
     ctx.strokeStyle = col;
-    ctx.lineWidth = bt * s.w;
+    ctx.lineWidth = bt * s.w * (isEst ? 0.85 : 1);
     ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
   }
+  ctx.setLineDash([]);
   const ls = pt(LM.LEFT_SHOULDER), rs = pt(LM.RIGHT_SHOULDER), nose = pt(LM.NOSE);
   if (ls.v >= 0.25 && rs.v >= 0.25 && nose.v >= 0.25) {
     const mx = 0.5 * (ls.x + rs.x), my = 0.5 * (ls.y + rs.y);
@@ -390,12 +403,15 @@ function drawSkeleton(pose, box, opts = {}) {
   for (const j of KEY_JOINTS) {
     const p = pt(j);
     if (p.v < 0.25) continue;
+    const isEstJ = reconSet.has(j);
     const isL = [LM.LEFT_SHOULDER, LM.LEFT_ELBOW, LM.LEFT_WRIST, LM.LEFT_HIP, LM.LEFT_KNEE, LM.LEFT_ANKLE, LM.LEFT_HEEL, LM.LEFT_FOOT_INDEX].includes(j);
     const rad = [LM.LEFT_HEEL, LM.RIGHT_HEEL, LM.LEFT_FOOT_INDEX, LM.RIGHT_FOOT_INDEX].includes(j) ? Math.max(3, bt * 0.65) : Math.max(5, bt * 1.15);
+    ctx.globalAlpha = isEstJ ? 0.82 : 1;
     ctx.fillStyle = "#0b0e13"; ctx.beginPath(); ctx.arc(p.x, p.y, rad + 2, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = isL ? COLORS.left : COLORS.right; ctx.beginPath(); ctx.arc(p.x, p.y, rad, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#f4f7fb"; ctx.beginPath(); ctx.arc(p.x, p.y, rad * 0.42, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = isEstJ ? "#cbd5e1" : "#f4f7fb"; ctx.beginPath(); ctx.arc(p.x, p.y, rad * (isEstJ ? 0.34 : 0.42), 0, Math.PI * 2); ctx.fill();
   }
+  ctx.globalAlpha = 1;
   if (showAngles && angles) {
     const useR = (pt(LM.RIGHT_HIP).v + pt(LM.RIGHT_KNEE).v) >= (pt(LM.LEFT_HIP).v + pt(LM.LEFT_KNEE).v);
     const hip = pt(useR ? LM.RIGHT_HIP : LM.LEFT_HIP), knee = pt(useR ? LM.RIGHT_KNEE : LM.LEFT_KNEE), ankle = pt(useR ? LM.RIGHT_ANKLE : LM.LEFT_ANKLE);
@@ -474,7 +490,10 @@ function drawCurrentFrame() {
   }
   if ($("opt-skeleton").checked) {
     const faults = $("opt-color-fault").checked ? new Set(fd.fault_groups || []) : new Set();
-    drawSkeleton(fd.landmarks, box, { faultGroups: faults, showAngles: $("opt-angles").checked, angles: fd.angles, exId: ex.id });
+    drawSkeleton(fd.landmarks, box, {
+      faultGroups: faults, showAngles: $("opt-angles").checked,
+      angles: fd.angles, exId: ex.id, reconstructedJoints: fd.reconstructed_joints || [],
+    });
   }
 
   $("hud-phase").textContent = fd.phase;
@@ -495,7 +514,10 @@ function drawCurveChart() {
   cctx.clearRect(0, 0, w, h);
   const pad = { l: 42, r: 16, t: 16, b: 28 }, pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
   const ideal = state.report.curves.ideal_primary, actual = state.report.curves.actual_primary;
-  const all = [...ideal, ...actual];
+  const bestRep = state.report.summary.total_reps >= 2 && state.report.curves.best_rep_primary?.length === ideal.length
+    ? state.report.curves.best_rep_primary
+    : null;
+  const all = bestRep ? [...ideal, ...actual, ...bestRep] : [...ideal, ...actual];
   const mn = Math.floor((Math.min(...all) - 10) / 10) * 10, mx = Math.ceil((Math.max(...all) + 10) / 10) * 10;
   const ry = Math.max(20, mx - mn);
   const xOf = (i) => pad.l + (i / (ideal.length - 1)) * pw;
@@ -513,6 +535,10 @@ function drawCurveChart() {
   cctx.fillText("100% Retorno", w - pad.r, h - 18);
   cctx.save(); cctx.setLineDash([5, 5]); cctx.strokeStyle = "rgba(237,241,246,0.62)"; cctx.lineWidth = 1.8;
   cctx.beginPath(); ideal.forEach((v, i) => (i ? cctx.lineTo(xOf(i), yOf(v)) : cctx.moveTo(xOf(i), yOf(v)))); cctx.stroke(); cctx.restore();
+  if (bestRep) {
+    cctx.save(); cctx.setLineDash([2, 3]); cctx.strokeStyle = "rgba(34,197,94,0.72)"; cctx.lineWidth = 1.7;
+    cctx.beginPath(); bestRep.forEach((v, i) => (i ? cctx.lineTo(xOf(i), yOf(v)) : cctx.moveTo(xOf(i), yOf(v)))); cctx.stroke(); cctx.restore();
+  }
   cctx.strokeStyle = COLORS.left; cctx.lineWidth = 2.4;
   cctx.beginPath(); actual.forEach((v, i) => (i ? cctx.lineTo(xOf(i), yOf(v)) : cctx.moveTo(xOf(i), yOf(v)))); cctx.stroke();
   const fd = state.report.frames[state.frameIdx];
@@ -532,9 +558,10 @@ async function createLandmarkerWithDelegate(modelKey, delegate) {
     baseOptions: { modelAssetPath: url, delegate },
     runningMode: "VIDEO",
     numPoses: 5,
-    minPoseDetectionConfidence: 0.4,
-    minPosePresenceConfidence: 0.4,
-    minTrackingConfidence: 0.4,
+    minPoseDetectionConfidence: 0.35,
+    minPosePresenceConfidence: 0.35,
+    minTrackingConfidence: 0.35,
+    outputSegmentationMasks: false,
   });
 }
 
@@ -670,10 +697,10 @@ async function processVideoInBrowser(file) {
     await yieldUI();
     let landmarker = await getLandmarker(modelKey, false);
 
-    // Escalar inferencia a máx 640px de ancho para ir rápido en móvil y portátil (mantiene precisión completa)
-    const srcW = probe.videoWidth || 640;
-    const srcH = probe.videoHeight || 360;
-    const scale = Math.min(1, 640 / Math.max(srcW, srcH));
+    // Escalar inferencia a máx 720px para mejorar detección de brazos/muñecas parcialmente ocultos
+    const srcW = probe.videoWidth || 720;
+    const srcH = probe.videoHeight || 405;
+    const scale = Math.min(1, 720 / Math.max(srcW, srcH));
     inferCanvas.width = Math.max(2, Math.round(srcW * scale));
     inferCanvas.height = Math.max(2, Math.round(srcH * scale));
 
@@ -681,6 +708,7 @@ async function processVideoInBrowser(file) {
     const maxDur = Math.min(dur, 45);
     const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
     const candsPerFrame = [];
+    const worldCandsPerFrame = [];
     const allTs = [];
 
     $("loading-title").textContent = `Analizando «${file.name}»...`;
@@ -714,8 +742,20 @@ async function processVideoInBrowser(file) {
         }
       }
 
-      const cands = (result.landmarks || []).map((lms) => lms.map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
+      const rawLms = result.landmarks || [];
+      const rawWorld = result.worldLandmarks || [];
+      const cands = [];
+      const wcands = [];
+      for (let pi = 0; pi < rawLms.length; pi++) {
+        cands.push(rawLms[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
+        wcands.push(
+          pi < rawWorld.length && rawWorld[pi]?.length >= 33
+            ? rawWorld[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1])
+            : null
+        );
+      }
       candsPerFrame.push(cands);
+      worldCandsPerFrame.push(wcands);
       allTs.push(t);
 
       const pct = Math.min(99, 6 + Math.round(((i + 1) / totalSteps) * 93));
@@ -725,19 +765,34 @@ async function processVideoInBrowser(file) {
     }
 
     const { isolated, stats } = selectPrimarySubject(candsPerFrame);
+    // Emparejar worldLandmarks 3D con la persona principal elegida en cada fotograma
+    const isolatedWorld = isolated.map((chosen, fi) => {
+      if (!chosen) return null;
+      const cands = candsPerFrame[fi] || [];
+      const wcands = worldCandsPerFrame[fi] || [];
+      for (let ci = 0; ci < cands.length; ci++) {
+        if (cands[ci] === chosen) return wcands[ci] || null;
+      }
+      return null;
+    });
     const detRaw = isolated.filter(Boolean).length;
-    const filled = interpolateMissing(isolated, 8);
+    const filled = interpolateMissing(isolated, 10);
+    const filledWorld = interpolateMissing(isolatedWorld, 10);
     const smoother = new PoseSmoother(1.8, 0.055, 1.0, 0.25);
-    const poses = [], timestamps = [];
+    const posesRaw = [], worldPoses = [], timestamps = [];
     filled.forEach((p, idx) => {
       if (!p) return;
-      poses.push(smoother.smooth(p, allTs[idx]));
+      posesRaw.push(smoother.smooth(p, allTs[idx]));
+      worldPoses.push(filledWorld[idx] || null);
       timestamps.push(allTs[idx]);
     });
 
-    if (poses.length < 4) {
+    if (posesRaw.length < 4) {
       throw new Error("No se detectó suficientemente a la persona principal. Prueba con cuerpo completo visible y buena luz.");
     }
+
+    // Refinamiento cinemático: calibración de longitudes óseas + interpolación angular + espejado bilateral + SavGol
+    const { poses, reconstructed, stats: refStats } = refinePoseSequence(posesRaw, sampleFps);
 
     if (state.videoObjectUrl) URL.revokeObjectURL(state.videoObjectUrl);
     state.videoObjectUrl = objUrl;
@@ -755,6 +810,9 @@ async function processVideoInBrowser(file) {
       height: probe.videoHeight || 720,
       detection_rate: Math.round((detRaw / totalSteps) * 1000) / 10,
       isolation: stats,
+      refinement: refStats,
+      world_poses: worldPoses,
+      reconstructed_joints: reconstructed,
       is_demo: false,
     };
 
@@ -766,7 +824,8 @@ async function processVideoInBrowser(file) {
     applyReport(rep, false);
     setPlaying(true);
     const isoMsg = stats.distractor_people_count > 0 ? ` · ${stats.distractor_people_count} persona(s) de fondo filtradas` : "";
-    showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}`, 5000);
+    const recMsg = refStats.reconstructed_frames > 0 ? ` · ${refStats.reconstructed_frames} fr. reconstruidos` : "";
+    showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}${recMsg}`, 5200);
   } catch (err) {
     console.error("Error procesando vídeo:", err);
     if (err.message !== "Análisis cancelado.") showToast(`Error: ${err.message}`, 7000);

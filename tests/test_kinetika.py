@@ -154,3 +154,121 @@ def test_detailed_auto_detection_all_builders():
         assert auto_rep["exercise"]["id"] in valid, f"Expected {valid}, got {auto_rep['exercise']['id']} for {ex_id}"
         assert len(auto_rep["exercise"]["detection_reasons_es"]) >= 1
         assert len(auto_rep["exercise"]["candidates"]) >= 1
+
+
+def test_arm_occlusion_recovery_constant_length():
+    import math
+    from kinetika import landmarks as lm
+    from kinetika.kinematics_refiner import calibrate_bone_lengths, refine_pose_sequence
+
+    curl = generate_demo_report("bicep_curl", faulty=False, reps=2, fps=20.0)
+    poses = [np.array(f["landmarks"], dtype=np.float64) for f in curl["frames"]]
+    cal_before = calibrate_bone_lengths(poses)
+
+    # Ocultar brazo izquierdo (codo y muñeca) detrás del cuerpo durante 8 frames con coordenadas erróneas
+    gap_slice = range(15, 23)
+    for i in gap_slice:
+        poses[i][lm.LEFT_ELBOW] = [0.05, 0.05, 0.0, 0.05]
+        poses[i][lm.LEFT_WRIST] = [0.95, 0.95, 0.0, 0.05]
+
+    refined, recon, stats = refine_pose_sequence(poses, fps=20.0)
+    assert stats["joints_angularly_interpolated"] >= 16
+    assert stats["reconstructed_frames"] >= 8
+    for i in gap_slice:
+        assert lm.LEFT_ELBOW in recon[i]
+        assert lm.LEFT_WRIST in recon[i]
+        ua = math.hypot(
+            refined[i][lm.LEFT_ELBOW, 0] - refined[i][lm.LEFT_SHOULDER, 0],
+            refined[i][lm.LEFT_ELBOW, 1] - refined[i][lm.LEFT_SHOULDER, 1],
+        )
+        fa = math.hypot(
+            refined[i][lm.LEFT_WRIST, 0] - refined[i][lm.LEFT_ELBOW, 0],
+            refined[i][lm.LEFT_WRIST, 1] - refined[i][lm.LEFT_ELBOW, 1],
+        )
+        assert abs(ua - cal_before["upper_arm"]) < cal_before["upper_arm"] * 0.22
+        assert abs(fa - cal_before["forearm"]) < cal_before["forearm"] * 0.22
+
+
+def test_bilateral_mirroring_lateral_view():
+    import math
+    from kinetika import landmarks as lm
+    from kinetika.kinematics_refiner import refine_pose_sequence
+
+    squat = generate_demo_report("squat", faulty=False, reps=1, fps=20.0)
+    poses = [np.array(f["landmarks"], dtype=np.float64) for f in squat["frames"]]
+    for p in poses:
+        p[lm.LEFT_ELBOW] = [0.1, 0.1, 0.0, 0.08]
+        p[lm.LEFT_WRIST] = [0.9, 0.9, 0.0, 0.08]
+
+    refined, recon, stats = refine_pose_sequence(poses, fps=20.0)
+    assert stats["limbs_mirrored"] >= len(poses)
+    for i, p in enumerate(refined):
+        assert lm.LEFT_ELBOW in recon[i]
+        ang_l = math.atan2(p[lm.LEFT_ELBOW, 1] - p[lm.LEFT_SHOULDER, 1], p[lm.LEFT_ELBOW, 0] - p[lm.LEFT_SHOULDER, 0])
+        ang_r = math.atan2(p[lm.RIGHT_ELBOW, 1] - p[lm.RIGHT_SHOULDER, 1], p[lm.RIGHT_ELBOW, 0] - p[lm.RIGHT_SHOULDER, 0])
+        assert abs(ang_l - ang_r) < 0.12
+
+
+def test_world_3d_angle_fusion():
+    from kinetika import landmarks as lm
+    from kinetika.geometry import compute_frame_angles
+
+    pose = np.zeros((33, 4), dtype=np.float64)
+    pose[:, 3] = 0.95
+    # En 2D la pierna izquierda parece recta (~180°), pero en world 3D está a 90°
+    pose[lm.LEFT_HIP] = [0.5, 0.4, 0.0, 0.95]
+    pose[lm.LEFT_KNEE] = [0.5, 0.6, 0.0, 0.95]
+    pose[lm.LEFT_ANKLE] = [0.5, 0.8, 0.0, 0.95]
+    pose[lm.LEFT_SHOULDER] = [0.5, 0.2, 0.0, 0.95]
+    pose[lm.RIGHT_SHOULDER] = [0.55, 0.2, 0.0, 0.95]
+    pose[lm.RIGHT_HIP] = [0.55, 0.4, 0.0, 0.95]
+    pose[lm.RIGHT_KNEE] = [0.55, 0.6, 0.0, 0.95]
+    pose[lm.RIGHT_ANKLE] = [0.55, 0.8, 0.0, 0.95]
+
+    world = pose.copy()
+    world[lm.LEFT_HIP] = [0.0, -0.4, 0.0, 0.95]
+    world[lm.LEFT_KNEE] = [0.0, 0.0, 0.0, 0.95]
+    world[lm.LEFT_ANKLE] = [0.0, 0.0, 0.4, 0.95]
+
+    a_2d = compute_frame_angles(pose, world_pose=None)
+    a_3d = compute_frame_angles(pose, world_pose=world)
+    assert a_2d["knee_l"] > 170.0
+    assert abs(a_3d["knee_l"] - (0.72 * 90.0 + 0.28 * 180.0)) < 1.5
+
+
+def test_squat_hips_rise_early_and_best_rep_template():
+    import json
+    import math
+    from kinetika import landmarks as lm
+
+    squat = generate_demo_report("squat", faulty=False, reps=2, fps=20.0)
+    poses = [np.array(f["landmarks"], dtype=np.float64) for f in squat["frames"]]
+    ts = [f["t"] for f in squat["frames"]]
+    r2 = squat["reps"][1]
+    p_idx, e_idx = r2["peak_idx"], r2["end_idx"]
+    early_end = p_idx + max(3, int((e_idx - p_idx) * 0.35))
+
+    # Inclinar el torso +16° extra al inicio de la subida de la rep 2 ("Good Morning" squat)
+    for i in range(p_idx + 1, early_end):
+        u = (i - p_idx) / max(1, early_end - p_idx)
+        extra_rad = math.radians(16.0 * math.sin(math.pi * u))
+        for s_i, h_i in ((lm.LEFT_SHOULDER, lm.LEFT_HIP), (lm.RIGHT_SHOULDER, lm.RIGHT_HIP)):
+            dx = poses[i][s_i, 0] - poses[i][h_i, 0]
+            dy = poses[i][s_i, 1] - poses[i][h_i, 1]
+            c, s = math.cos(extra_rad), math.sin(extra_rad)
+            poses[i][s_i, 0] = poses[i][h_i, 0] + dx * c - dy * s
+            poses[i][s_i, 1] = poses[i][h_i, 1] + dx * s + dy * c
+
+    rep = analyze_pose_sequence(
+        poses, ts, fps=20.0, exercise_id="squat",
+        video_meta={"world_poses": [p.copy() for p in poses]},
+    )
+    assert rep["schema_version"] == "1.2"
+    assert "world_poses" not in rep["meta"]
+    assert rep["summary"]["best_rep_num"] == 1
+    assert len(rep["curves"]["best_rep_primary"]) == 51
+    assert rep["summary"]["consistency_pct"] is not None
+    assert any(iss["code"] == "squat_hips_rise_early" for iss in rep["issues"])
+    assert any("lin_vel_torso_s" in x for x in rep["fatigue"]["per_rep_fatigue"])
+    json.dumps(rep)
+

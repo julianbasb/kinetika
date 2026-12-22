@@ -42,7 +42,7 @@
         </select>
       </label>
 
-      <label class="select-group" for="model-select">
+      <label class="select-group" for="model-select" title="Usa Heavy si los brazos o piernas se ocultan detrás del cuerpo">
         <span>Precisión</span>
         <select id="model-select">
           <option value="full" selected>MediaPipe Full</option>
@@ -109,6 +109,7 @@
             <span class="dot dot-left"></span>Izq
             <span class="dot dot-right"></span>Der
             <span class="dot dot-err"></span>Alerta
+            <span style="display:inline-block;width:12px;border-top:2px dashed #94a3b8;margin-left:4px;vertical-align:middle;" title="Segmento reconstruido por oclusión"></span>Est.
           </div>
         </div>
 
@@ -161,6 +162,7 @@
           <div class="curve-legend">
             <span><i class="swatch swatch-actual"></i>Ejecución</span>
             <span><i class="swatch swatch-ideal"></i>Referencia ideal</span>
+            <span><i class="swatch" style="background:none;border-top:2px dotted #22c55e;height:0;"></i>Mejor rep</span>
             <span id="curve-match-chip" class="mono metric-chip">Coincidencia --%</span>
           </div>
         </div>
@@ -296,6 +298,6 @@
   </main>
 
   <div id="toast" class="toast" hidden></div>
-  <script type="module" src="js/app.js?v=2"></script>
+  <script type="module" src="js/app.js?v=3"></script>
 </body>
 </html>

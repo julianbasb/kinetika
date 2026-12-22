@@ -209,14 +209,19 @@ def analyze_pose_sequence(
 ) -> Dict:
     """
     Ejecuta el análisis biomecánico completo sobre una secuencia de poses (N, 33, 4).
-    Devuelve un diccionario listo para serializar a JSON, renderizar en vídeo y mostrar en la web.
+    Aprovecha 'world_poses' (3D) y 'reconstructed_joints' si vienen en video_meta.
     """
     if not landmarks_seq:
         raise ValueError("No se detectaron poses válidas en el vídeo.")
 
+    meta_in = video_meta or {}
+    world_poses = meta_in.get("world_poses") or [None] * len(landmarks_seq)
+    recon_list = meta_in.get("reconstructed_joints") or [[] for _ in landmarks_seq]
+
     frames: List[Dict] = []
     for idx, (pose, ts) in enumerate(zip(landmarks_seq, timestamps)):
-        angles = compute_frame_angles(pose)
+        wp = world_poses[idx] if idx < len(world_poses) else None
+        angles = compute_frame_angles(pose, world_pose=wp)
         view = compute_view_plane(pose)
         sym = compute_bilateral_symmetry(angles, view)
         frames.append({
@@ -226,6 +231,7 @@ def analyze_pose_sequence(
             "symmetry": round(sym, 1) if sym is not None else None,
             "angles": {k: round(float(v), 2) for k, v in angles.items()},
             "landmarks": [[round(float(v), 5) for v in row] for row in pose.tolist()],
+            "reconstructed_joints": [int(j) for j in (recon_list[idx] if idx < len(recon_list) else [])],
             "phase": "Preparación",
             "rep": None,
             "fault_groups": [],
@@ -423,20 +429,42 @@ def analyze_pose_sequence(
 
     fatigue = estimate_proximity_to_failure(reps_out, frames, spec)
 
+    # Plantilla personal "VS tu mejor repetición" (inspirado en powerpath-lift-analysis)
+    best_rep_num: Optional[int] = None
+    best_rep_curve: List[float] = []
+    consistency_pct: Optional[float] = None
+    if reps_out and len(resampled_primary_list) == len(reps_out):
+        best_idx = max(
+            range(len(reps_out)),
+            key=lambda i: (reps_out[i]["form_score"], reps_out[i]["depth_pct"]),
+        )
+        best_rep_num = int(reps_out[best_idx]["rep"])
+        best_rep_curve = resampled_primary_list[best_idx]
+        if len(reps_out) >= 2:
+            rmses_vs_best = [
+                float(np.sqrt(np.mean((np.asarray(c) - np.asarray(best_rep_curve)) ** 2)))
+                for i, c in enumerate(resampled_primary_list)
+                if i != best_idx
+            ]
+            consistency_pct = round(float(np.clip(100.0 - float(np.mean(rmses_vs_best)) * 1.6, 0.0, 100.0)), 1)
+        else:
+            consistency_pct = 100.0
+
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "meta": {
             "fps": round(float(fps), 2),
             "frame_count": len(frames),
             "duration_s": round(float(ts_arr[-1] - ts_arr[0]) if len(ts_arr) > 1 else 0.0, 2),
             "view_plane": dominant_view,
-            "source": (video_meta or {}).get("source", "video"),
-            "width": (video_meta or {}).get("width", 1280),
-            "height": (video_meta or {}).get("height", 720),
-            "filename": (video_meta or {}).get("filename", "video.mp4"),
-            "is_demo": bool((video_meta or {}).get("is_demo", False)),
-            "isolation": (video_meta or {}).get("isolation"),
-            "detection_rate": (video_meta or {}).get("detection_rate"),
+            "source": meta_in.get("source", "video"),
+            "width": meta_in.get("width", 1280),
+            "height": meta_in.get("height", 720),
+            "filename": meta_in.get("filename", "video.mp4"),
+            "is_demo": bool(meta_in.get("is_demo", False)),
+            "isolation": meta_in.get("isolation"),
+            "refinement": meta_in.get("refinement"),
+            "detection_rate": meta_in.get("detection_rate"),
         },
         "exercise": {
             "id": spec.id,
@@ -468,6 +496,8 @@ def analyze_pose_sequence(
             "avg_concentric_s": avg_con,
             "curve_match_pct": curve_match_pct,
             "rmse_deg": round(rmse_primary, 1),
+            "best_rep_num": best_rep_num,
+            "consistency_pct": consistency_pct,
             "rir_estimate": fatigue["rir_estimate"],
             "rir_range_label": fatigue["rir_range_label"],
             "disclaimer_es": summary_note,
@@ -477,6 +507,7 @@ def analyze_pose_sequence(
             "phase_pct": [round(i * 2.0, 1) for i in range(51)],
             "ideal_primary": ideal_prim,
             "actual_primary": actual_curve_mean,
+            "best_rep_primary": best_rep_curve,
             "ideal_secondary": ideal_sec,
             "actual_secondary": actual_sec_mean,
             "per_rep_primary": resampled_primary_list,

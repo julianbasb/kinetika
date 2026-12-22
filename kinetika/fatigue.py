@@ -149,12 +149,12 @@ def estimate_proximity_to_failure(
             "disclaimer_es": disclaimer,
         }
 
-    # Calcular velocidad angular concéntrica media y pico por cada repetición
+    # Calcular velocidad concéntrica combinando velocidad angular (°/s) y vertical normalizada (troncos/s)
     raw_stats: List[Dict] = []
     for r in reps:
         p_idx, e_idx = r["peak_idx"], r["end_idx"]
         con_s = max(float(r["concentric_s"]), 0.15)
-        mean_vel = float(r["rom_deg"]) / con_s
+        ang_vel = float(r["rom_deg"]) / con_s
 
         if spec.phase_direction == "decreasing":
             seg_frames = frames[p_idx : e_idx + 1]
@@ -165,7 +165,12 @@ def estimate_proximity_to_failure(
         seg_ts = [f["t"] for f in seg_frames]
         sticking = _has_sticking_point(seg_angles, seg_ts, spec.phase_direction)
 
-        # Comprobar si la última repetición se quedó sin terminar/bloquear
+        # Velocidad lineal normalizada por largo de tronco (invariante al zoom de cámara)
+        torso_l = max(float(np.median([f["angles"]["torso_len"] for f in seg_frames])), 0.08)
+        y_key = "mid_hip_y" if spec.id in ("squat", "deadlift", "lunge", "pullup") else "wrist_y"
+        lin_disp = abs(float(seg_frames[-1]["angles"][y_key]) - float(seg_frames[0]["angles"][y_key])) / torso_l if len(seg_frames) >= 2 else 0.0
+        lin_vel = lin_disp / con_s
+
         end_ang = float(frames[e_idx]["angles"][spec.primary_angle])
         start_ang = float(frames[r["start_idx"]]["angles"][spec.primary_angle])
         if spec.phase_direction == "decreasing":
@@ -175,7 +180,8 @@ def estimate_proximity_to_failure(
 
         raw_stats.append({
             "rep": int(r["rep"]),
-            "con_vel_deg_s": mean_vel,
+            "con_vel_deg_s": ang_vel,
+            "lin_vel_torso_s": lin_vel,
             "concentric_s": float(r["concentric_s"]),
             "depth_pct": float(r["depth_pct"]),
             "form_score": float(r["form_score"]),
@@ -183,28 +189,31 @@ def estimate_proximity_to_failure(
             "incomplete_lockout": incomplete_lockout,
         })
 
-    # Referencia de frescura: mejor velocidad y profundidad de las primeras repeticiones (máx 2)
+    # Referencia de frescura: mejor velocidad angular y lineal de las primeras repeticiones (máx 2)
     ref_slice = raw_stats[: min(2, len(raw_stats))]
     best_vel = max(x["con_vel_deg_s"] for x in ref_slice) or 1e-4
+    best_lin = max(x["lin_vel_torso_s"] for x in ref_slice) or 1e-4
     fastest_con_s = min(x["concentric_s"] for x in ref_slice) or 0.15
     best_depth = max(x["depth_pct"] for x in ref_slice)
     best_form = max(x["form_score"] for x in ref_slice)
 
     per_rep_fatigue: List[Dict] = []
     for idx, x in enumerate(raw_stats):
-        vel_loss = max(0.0, (1.0 - x["con_vel_deg_s"] / best_vel) * 100.0)
+        ang_loss = max(0.0, (1.0 - x["con_vel_deg_s"] / best_vel) * 100.0)
+        lin_loss = max(0.0, (1.0 - x["lin_vel_torso_s"] / best_lin) * 100.0)
+        vel_loss = ang_loss * 0.6 + lin_loss * 0.4 if best_lin > 0.12 else ang_loss
         slowdown = max(0.0, (x["concentric_s"] / fastest_con_s - 1.0) * 100.0)
         depth_drop = max(0.0, best_depth - x["depth_pct"])
         form_drop = max(0.0, best_form - x["form_score"])
         failed = x["incomplete_lockout"] and idx == len(raw_stats) - 1
 
         rir_rep = _rir_from_loss(vel_loss, slowdown, depth_drop, form_drop, x["sticking_point"], failed)
-        # Índice de fatiga/esfuerzo percibido estimado (0..100)
         grind = float(np.clip(vel_loss * 1.45 + depth_drop * 1.1 + form_drop * 0.8 + (18.0 if x["sticking_point"] else 0.0), 0.0, 100.0))
 
         per_rep_fatigue.append({
             "rep": int(x["rep"]),
             "con_vel_deg_s": round(x["con_vel_deg_s"], 1),
+            "lin_vel_torso_s": round(x["lin_vel_torso_s"], 2),
             "velocity_loss_pct": round(vel_loss, 1),
             "concentric_s": round(x["concentric_s"], 2),
             "slowdown_pct": round(slowdown, 1),

@@ -1,4 +1,4 @@
-"""Estimador de pose sobre vídeo usando MediaPipe Pose Landmarker (Tasks API) con aislamiento de persona principal."""
+"""Estimador de pose sobre vídeo usando MediaPipe Pose Landmarker (Tasks API) con aislamiento y refinamiento cinemático."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 
 from .filters import PoseSmoother
+from .kinematics_refiner import refine_pose_sequence
 from .subject_tracker import select_primary_subject
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ def _interpolate_missing(
     raw_seq: List[Optional[np.ndarray]],
     max_gap: int = 8,
 ) -> List[Optional[np.ndarray]]:
-    """Rellena pequeñas oclusiones (1..max_gap frames) mediante interpolación lineal."""
+    """Rellena pequeñas oclusiones completas (1..max_gap frames) mediante interpolación lineal."""
     out = [p.copy() if p is not None else None for p in raw_seq]
     valid_indices = [i for i, p in enumerate(out) if p is not None]
     if len(valid_indices) < 2:
@@ -71,22 +72,17 @@ def extract_poses_from_video(
     model_name: str = "full",
     max_fps: float = 30.0,
     max_frames: Optional[int] = None,
-    min_detection_confidence: float = 0.45,
-    min_presence_confidence: float = 0.45,
-    min_tracking_confidence: float = 0.45,
+    min_detection_confidence: float = 0.36,
+    min_presence_confidence: float = 0.36,
+    min_tracking_confidence: float = 0.36,
     smooth: bool = True,
     max_poses: int = 5,
     enable_segmentation: bool = True,
 ) -> Tuple[List[np.ndarray], List[float], List[int], Dict, Dict[int, np.ndarray]]:
     """
-    Lee un vídeo, detecta hasta 'max_poses' personas y AÍSLA únicamente a la persona principal.
-
-    Devuelve:
-      - poses: lista de arrays (33, 4) suavizados del sujeto principal
-      - timestamps: tiempos en segundos de cada pose
-      - frame_indices: índice original de frame en el vídeo
-      - video_meta: metadatos + estadísticas de aislamiento de fondo
-      - seg_masks: mapa {frame_orig_idx: mask_float32_H_W} para difuminar el fondo en el render
+    Lee un vídeo, detecta hasta 'max_poses' personas, extrae landmarks 2D + world 3D,
+    aísla únicamente a la persona principal y aplica refinamiento cinemático con longitudes
+    óseas calibradas (recuperando brazos/piernas ocultos detrás del cuerpo).
     """
     path = Path(video_path)
     if not path.exists():
@@ -119,6 +115,7 @@ def extract_poses_from_video(
     )
 
     candidates_per_frame: List[List[np.ndarray]] = []
+    world_cands_per_frame: List[List[np.ndarray]] = []
     all_ts: List[float] = []
     all_orig_idx: List[int] = []
     seg_masks: Dict[int, np.ndarray] = {}
@@ -144,16 +141,25 @@ def extract_poses_from_video(
 
                 result = landmarker.detect_for_video(mp_img, ts_ms)
                 frame_cands: List[np.ndarray] = []
+                frame_wcands: List[np.ndarray] = []
                 if result.pose_landmarks:
-                    for lms in result.pose_landmarks:
+                    for pi, lms in enumerate(result.pose_landmarks):
                         arr = np.array(
                             [[lm.x, lm.y, lm.z, getattr(lm, "visibility", 1.0)] for lm in lms],
                             dtype=np.float64,
                         )
                         frame_cands.append(arr)
+                        if result.pose_world_landmarks and pi < len(result.pose_world_landmarks):
+                            wlms = result.pose_world_landmarks[pi]
+                            warr = np.array(
+                                [[lm.x, lm.y, lm.z, getattr(lm, "visibility", 1.0)] for lm in wlms],
+                                dtype=np.float64,
+                            )
+                            frame_wcands.append(warr)
+                        else:
+                            frame_wcands.append(None)
 
                 if enable_segmentation and result.segmentation_masks:
-                    # Combinar o tomar la máscara global de segmentación reducida para ahorrar RAM
                     try:
                         m = result.segmentation_masks[0].numpy_view()
                         if m.ndim == 3:
@@ -165,6 +171,7 @@ def extract_poses_from_video(
                         pass
 
                 candidates_per_frame.append(frame_cands)
+                world_cands_per_frame.append(frame_wcands)
                 all_ts.append(ts_s)
                 all_orig_idx.append(frame_idx)
                 sampled += 1
@@ -172,24 +179,45 @@ def extract_poses_from_video(
 
     cap.release()
 
-    # Aislar únicamente al sujeto principal ignorando personas/reflejos de fondo
     isolated_seq, iso_stats = select_primary_subject(candidates_per_frame)
+    # Emparejar pose_world_landmarks correspondiente al sujeto ganador en cada frame
+    isolated_world: List[Optional[np.ndarray]] = []
+    for fi, chosen in enumerate(isolated_seq):
+        if chosen is None:
+            isolated_world.append(None)
+            continue
+        matched_w = None
+        for ci, cand in enumerate(candidates_per_frame[fi]):
+            if cand is chosen and ci < len(world_cands_per_frame[fi]):
+                matched_w = world_cands_per_frame[fi][ci]
+                break
+        isolated_world.append(matched_w)
+
     detected_raw = sum(1 for p in isolated_seq if p is not None)
-    filled_seq = _interpolate_missing(isolated_seq, max_gap=8)
+    filled_seq = _interpolate_missing(isolated_seq, max_gap=10)
+    filled_world = _interpolate_missing(isolated_world, max_gap=10)
 
     smoother = PoseSmoother(min_cutoff=1.8, beta=0.055, d_cutoff=1.0)
     poses: List[np.ndarray] = []
+    world_poses: List[Optional[np.ndarray]] = []
     timestamps: List[float] = []
     frame_indices: List[int] = []
 
-    for pose, ts, fidx in zip(filled_seq, all_ts, all_orig_idx):
+    for pose, wpose, ts, fidx in zip(filled_seq, filled_world, all_ts, all_orig_idx):
         if pose is None:
             continue
         if smooth:
             pose = smoother.smooth(pose, ts)
         poses.append(pose)
+        world_poses.append(wpose)
         timestamps.append(ts)
         frame_indices.append(fidx)
+
+    # Refinamiento cinemático: calibración ósea + recuperación angular + espejado bilateral + Savitzky-Golay
+    reconstructed_joints: List[List[int]] = [[] for _ in poses]
+    ref_stats: Dict = {}
+    if poses:
+        poses, reconstructed_joints, ref_stats = refine_pose_sequence(poses, fps=eff_fps)
 
     video_meta = {
         "filename": path.name,
@@ -206,5 +234,8 @@ def extract_poses_from_video(
         "source": "mediapipe_video",
         "is_demo": False,
         "isolation": iso_stats,
+        "refinement": ref_stats,
+        "world_poses": world_poses,
+        "reconstructed_joints": reconstructed_joints,
     }
     return poses, timestamps, frame_indices, video_meta, seg_masks

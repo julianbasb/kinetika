@@ -151,7 +151,8 @@ def draw_pose_frame(
                     thick = max(1, int(round((1.5 + 2.5 * frac) * scale)))
                     cv2.line(canvas, pts[k - 1], pts[k], col, thick, cv2.LINE_AA)
 
-    # Huesos del esqueleto de palitos
+    # Huesos del esqueleto de palitos (segmentos reconstruidos por oclusión van discontinuos)
+    recon_set = set(frame_data.get("reconstructed_joints", []))
     base_thick = max(3, int(round(5.0 * scale)))
     for seg in lm.SKELETON_SEGMENTS:
         if _vis(pose, seg.start) < min_vis or _vis(pose, seg.end) < min_vis:
@@ -169,8 +170,19 @@ def draw_pose_frame(
         else:
             color = COLOR_CENTER
 
-        cv2.line(canvas, p1, p2, (12, 14, 18), thick + 4, cv2.LINE_AA)
-        cv2.line(canvas, p1, p2, color, thick, cv2.LINE_AA)
+        is_est = seg.start in recon_set or seg.end in recon_set
+        if is_est:
+            dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            steps = max(2, int(dist // max(8, int(10 * scale))))
+            for k in range(0, steps, 2):
+                t0, t1 = k / steps, min(1.0, (k + 1) / steps)
+                a = (int(p1[0] + (p2[0] - p1[0]) * t0), int(p1[1] + (p2[1] - p1[1]) * t0))
+                b = (int(p1[0] + (p2[0] - p1[0]) * t1), int(p1[1] + (p2[1] - p1[1]) * t1))
+                cv2.line(canvas, a, b, (12, 14, 18), thick + 2, cv2.LINE_AA)
+                cv2.line(canvas, a, b, color, max(2, thick - 1), cv2.LINE_AA)
+        else:
+            cv2.line(canvas, p1, p2, (12, 14, 18), thick + 4, cv2.LINE_AA)
+            cv2.line(canvas, p1, p2, color, thick, cv2.LINE_AA)
 
     # Cabeza y cuello
     if _vis(pose, lm.LEFT_SHOULDER) >= min_vis and _vis(pose, lm.RIGHT_SHOULDER) >= min_vis and _vis(pose, lm.NOSE) >= min_vis:

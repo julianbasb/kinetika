@@ -129,6 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Reps válidas: {sm['valid_reps']}/{sm['total_reps']} | Prof.: {sm['depth_pct']}% | RIR est.: {ft['rir_range_label']} (conf. {ft['confidence']})")
     if iso:
         print(f"Aislamiento: {iso.get('distractor_people_count', 0)} persona(s) de fondo descartada(s) | Persistencia sujeto: {iso.get('winner_persistence_pct', 100)}%")
+    ref = rep["meta"].get("refinement") or {}
+    if ref:
+        print(
+            f"Refinamiento: {ref.get('reconstructed_frames', 0)} fr. reconstruidos | "
+            f"interp. angular: {ref.get('joints_angularly_interpolated', 0)} | "
+            f"espejado: {ref.get('limbs_mirrored', 0)} | outliers: {ref.get('outliers_rejected', 0)}"
+        )
     print(f"Vídeo anotado: {res['video_path']}")
     print(f"Informe JSON:  {res['report_path']}")
     print(f"Resumen MD:    {res['summary_path']}")

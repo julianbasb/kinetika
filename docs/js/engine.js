@@ -327,13 +327,289 @@ export function interpolateMissing(rawSeq, maxGap = 8) {
   return out;
 }
 
+// ---------- Refinamiento cinemático: longitudes óseas fijas y recuperación de oclusiones ----------
+const BONE_CHAINS = [
+  [LM.LEFT_SHOULDER, LM.LEFT_ELBOW, "upper_arm"],
+  [LM.RIGHT_SHOULDER, LM.RIGHT_ELBOW, "upper_arm"],
+  [LM.LEFT_ELBOW, LM.LEFT_WRIST, "forearm"],
+  [LM.RIGHT_ELBOW, LM.RIGHT_WRIST, "forearm"],
+  [LM.LEFT_HIP, LM.LEFT_KNEE, "thigh"],
+  [LM.RIGHT_HIP, LM.RIGHT_KNEE, "thigh"],
+  [LM.LEFT_KNEE, LM.LEFT_ANKLE, "shin"],
+  [LM.RIGHT_KNEE, LM.RIGHT_ANKLE, "shin"],
+];
+
+const MIRROR_PAIRS = [
+  ["upper_arm", LM.LEFT_SHOULDER, LM.LEFT_ELBOW, LM.RIGHT_SHOULDER, LM.RIGHT_ELBOW],
+  ["forearm", LM.LEFT_ELBOW, LM.LEFT_WRIST, LM.RIGHT_ELBOW, LM.RIGHT_WRIST],
+  ["thigh", LM.LEFT_HIP, LM.LEFT_KNEE, LM.RIGHT_HIP, LM.RIGHT_KNEE],
+  ["shin", LM.LEFT_KNEE, LM.LEFT_ANKLE, LM.RIGHT_KNEE, LM.RIGHT_ANKLE],
+];
+
+const REF_HIGH_VIS = 0.58;
+const REF_LOW_VIS = 0.44;
+const len2d = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+const segAngle2d = (parent, child) => Math.atan2(child[1] - parent[1], child[0] - parent[0]);
+const round4 = (v) => Math.round(v * 10000) / 10000;
+
+export function calibrateBoneLengths(poses) {
+  const buckets = { upper_arm: [], forearm: [], thigh: [], shin: [], torso: [] };
+  for (const p of poses) {
+    for (const [par, ch, group] of BONE_CHAINS) {
+      if ((p[par][3] ?? 1) >= REF_HIGH_VIS && (p[ch][3] ?? 1) >= REF_HIGH_VIS) {
+        const d = len2d(p[par], p[ch]);
+        if (d > 0.025 && d < 0.65) buckets[group].push(d);
+      }
+    }
+    for (const [s, h] of [[LM.LEFT_SHOULDER, LM.LEFT_HIP], [LM.RIGHT_SHOULDER, LM.RIGHT_HIP]]) {
+      if ((p[s][3] ?? 1) >= REF_HIGH_VIS && (p[h][3] ?? 1) >= REF_HIGH_VIS) {
+        const d = len2d(p[s], p[h]);
+        if (d > 0.08 && d < 0.70) buckets.torso.push(d);
+      }
+    }
+  }
+  const torsoEst = buckets.torso.length >= 4 ? percentile(buckets.torso, 72) : 0.25;
+  // Ratios antropométricos de respaldo (Winter / Drillis-Contini)
+  const defaults = {
+    upper_arm: torsoEst * 0.56,
+    forearm: torsoEst * 0.50,
+    thigh: torsoEst * 0.85,
+    shin: torsoEst * 0.82,
+  };
+  const calibrated = { torso: round4(torsoEst) };
+  for (const [key, fallback] of Object.entries(defaults)) {
+    const vals = buckets[key];
+    calibrated[key] = round4(
+      vals.length >= 4 ? clamp(percentile(vals, 72), fallback * 0.62, fallback * 1.42) : fallback
+    );
+  }
+  return calibrated;
+}
+
+function rejectJointOutliers(poses, torsoLen, fps) {
+  if (poses.length < 3) return 0;
+  const maxStep = Math.max(0.08, torsoLen * 0.65) * (30 / Math.max(fps, 10));
+  const joints = [
+    LM.LEFT_ELBOW, LM.RIGHT_ELBOW, LM.LEFT_WRIST, LM.RIGHT_WRIST,
+    LM.LEFT_KNEE, LM.RIGHT_KNEE, LM.LEFT_ANKLE, LM.RIGHT_ANKLE,
+  ];
+  let rejected = 0;
+  for (let i = 1; i < poses.length - 1; i++) {
+    const prev = poses[i - 1], cur = poses[i], next = poses[i + 1];
+    for (const j of joints) {
+      if ((cur[j][3] ?? 1) > 0.85) continue;
+      const dPrev = len2d(prev[j], cur[j]);
+      const dNext = len2d(cur[j], next[j]);
+      const dBridge = len2d(prev[j], next[j]);
+      if (dPrev > maxStep && dNext > maxStep && dBridge < maxStep * 1.25) {
+        cur[j][3] = Math.min(cur[j][3] ?? 1, 0.15);
+        rejected++;
+      }
+    }
+  }
+  return rejected;
+}
+
+function angularInterpolateChain(poses, par, ch, boneLen, reconstructed, maxGapFrames) {
+  const n = poses.length;
+  const good = [];
+  for (let i = 0; i < n; i++) {
+    if ((poses[i][ch][3] ?? 1) >= REF_LOW_VIS && (poses[i][par][3] ?? 1) >= 0.3) good.push(i);
+  }
+  if (!good.length) return 0;
+  let fixed = 0;
+  for (let k = 0; k < good.length - 1; k++) {
+    const i0 = good[k], i1 = good[k + 1], gap = i1 - i0 - 1;
+    if (gap >= 1 && gap <= maxGapFrames) {
+      const a0 = segAngle2d(poses[i0][par], poses[i0][ch]);
+      const a1 = segAngle2d(poses[i1][par], poses[i1][ch]);
+      let diff = (a1 - a0 + Math.PI) % (2 * Math.PI);
+      if (diff < 0) diff += 2 * Math.PI;
+      diff -= Math.PI;
+      const l0 = clamp(len2d(poses[i0][par], poses[i0][ch]), boneLen * 0.72, boneLen * 1.15);
+      const l1 = clamp(len2d(poses[i1][par], poses[i1][ch]), boneLen * 0.72, boneLen * 1.15);
+      for (let s = 1; s <= gap; s++) {
+        const a = s / (gap + 1);
+        const idx = i0 + s;
+        const ang = a0 + diff * a;
+        const rad = boneLen * 0.65 + (l0 * (1 - a) + l1 * a) * 0.35;
+        poses[idx][ch][0] = poses[idx][par][0] + Math.cos(ang) * rad;
+        poses[idx][ch][1] = poses[idx][par][1] + Math.sin(ang) * rad;
+        poses[idx][ch][2] = (poses[i0][ch][2] ?? 0) * (1 - a) + (poses[i1][ch][2] ?? 0) * a;
+        poses[idx][ch][3] = Math.max(poses[idx][ch][3] ?? 0, 0.50);
+        reconstructed[idx].add(ch);
+        fixed++;
+      }
+    }
+  }
+  const edgeCap = Math.min(6, Math.floor(maxGapFrames / 2));
+  const first = good[0];
+  if (first >= 1 && first <= edgeCap) {
+    const ang = segAngle2d(poses[first][par], poses[first][ch]);
+    for (let idx = 0; idx < first; idx++) {
+      poses[idx][ch][0] = poses[idx][par][0] + Math.cos(ang) * boneLen;
+      poses[idx][ch][1] = poses[idx][par][1] + Math.sin(ang) * boneLen;
+      poses[idx][ch][2] = poses[first][ch][2] ?? 0;
+      poses[idx][ch][3] = Math.max(poses[idx][ch][3] ?? 0, 0.48);
+      reconstructed[idx].add(ch);
+      fixed++;
+    }
+  }
+  const last = good[good.length - 1];
+  if (n - 1 - last >= 1 && n - 1 - last <= edgeCap) {
+    const ang = segAngle2d(poses[last][par], poses[last][ch]);
+    for (let idx = last + 1; idx < n; idx++) {
+      poses[idx][ch][0] = poses[idx][par][0] + Math.cos(ang) * boneLen;
+      poses[idx][ch][1] = poses[idx][par][1] + Math.sin(ang) * boneLen;
+      poses[idx][ch][2] = poses[last][ch][2] ?? 0;
+      poses[idx][ch][3] = Math.max(poses[idx][ch][3] ?? 0, 0.48);
+      reconstructed[idx].add(ch);
+      fixed++;
+    }
+  }
+  return fixed;
+}
+
+function applyBilateralMirroring(poses, boneLengths, reconstructed) {
+  let mirrored = 0;
+  for (let i = 0; i < poses.length; i++) {
+    const p = poses[i];
+    const shDx = Math.abs(p[LM.LEFT_SHOULDER][0] - p[LM.RIGHT_SHOULDER][0]);
+    if (shDx > boneLengths.torso * 0.52) continue;
+    for (const [group, lp, lc, rp, rc] of MIRROR_PAIRS) {
+      const blen = boneLengths[group];
+      const vl = p[lc][3] ?? 1, vr = p[rc][3] ?? 1;
+      if (vl < REF_LOW_VIS && vr >= REF_HIGH_VIS && (p[lp][3] ?? 1) >= 0.35) {
+        const ang = segAngle2d(p[rp], p[rc]);
+        p[lc][0] = p[lp][0] + Math.cos(ang) * blen;
+        p[lc][1] = p[lp][1] + Math.sin(ang) * blen;
+        p[lc][2] = -(p[rc][2] ?? 0);
+        p[lc][3] = 0.49;
+        reconstructed[i].add(lc);
+        mirrored++;
+      } else if (vr < REF_LOW_VIS && vl >= REF_HIGH_VIS && (p[rp][3] ?? 1) >= 0.35) {
+        const ang = segAngle2d(p[lp], p[lc]);
+        p[rc][0] = p[rp][0] + Math.cos(ang) * blen;
+        p[rc][1] = p[rp][1] + Math.sin(ang) * blen;
+        p[rc][2] = -(p[lc][2] ?? 0);
+        p[rc][3] = 0.49;
+        reconstructed[i].add(rc);
+        mirrored++;
+      }
+    }
+  }
+  return mirrored;
+}
+
+function enforceBoneLengths(poses, boneLengths, reconstructed, tolerance = 0.16) {
+  let projected = 0;
+  for (let i = 0; i < poses.length; i++) {
+    const p = poses[i];
+    for (const [par, ch, group] of BONE_CHAINS) {
+      const targetLen = boneLengths[group];
+      const curLen = len2d(p[par], p[ch]);
+      if (curLen < 1e-5) continue;
+      const visC = p[ch][3] ?? 1;
+      const lo = visC >= 0.80 ? targetLen * 0.62 : targetLen * (1 - tolerance);
+      const hi = visC >= 0.80 ? targetLen * 1.18 : targetLen * (1 + tolerance);
+      if (curLen < lo || curLen > hi) {
+        const clampedLen = curLen < lo ? lo : hi;
+        const blend = visC < 0.65 ? 0.85 : 0.65;
+        const finalLen = curLen * (1 - blend) + clampedLen * blend;
+        const ang = segAngle2d(p[par], p[ch]);
+        p[ch][0] = p[par][0] + Math.cos(ang) * finalLen;
+        p[ch][1] = p[par][1] + Math.sin(ang) * finalLen;
+        if (visC < 0.62) reconstructed[i].add(ch);
+        projected++;
+      }
+    }
+  }
+  return projected;
+}
+
+function savgolSmooth1D(vals, win) {
+  const n = vals.length;
+  const m = Math.floor(win / 2);
+  if (m < 2 || n < win) return vals;
+  const denom = (2 * m - 1) * (2 * m + 1) * (2 * m + 3);
+  const w = [];
+  for (let k = -m; k <= m; k++) {
+    w.push((3 * (3 * m * m + 3 * m - 1 - 5 * k * k)) / denom);
+  }
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let k = -m; k <= m; k++) {
+      // Reflexión en bordes para evitar caída de fase o encogimiento en extremos
+      let idx = i + k;
+      if (idx < 0) idx = -idx;
+      else if (idx >= n) idx = 2 * n - 2 - idx;
+      acc += vals[clamp(idx, 0, n - 1)] * w[k + m];
+    }
+    out[i] = acc;
+  }
+  return out;
+}
+
+function zeroPhaseSmoothPoses(poses, fps) {
+  const n = poses.length;
+  if (n < 7) return;
+  let win = Math.max(5, Math.round(fps * 0.24) | 1);
+  win = Math.min(win, n % 2 === 1 ? n : n - 1);
+  if (win < 5) return;
+  for (let j = 0; j < 33; j++) {
+    for (let c = 0; c < 3; c++) {
+      const col = poses.map((p) => p[j][c] ?? 0);
+      const sm = savgolSmooth1D(col, win);
+      for (let i = 0; i < n; i++) poses[i][j][c] = sm[i];
+    }
+  }
+}
+
+export function refinePoseSequence(poses, fps = 25) {
+  if (!poses.length) return { poses: [], reconstructed: [], stats: {} };
+  const work = poses.map((p) => p.map((r) => [r[0], r[1], r[2] ?? 0, r[3] ?? 1]));
+  const reconstructed = work.map(() => new Set());
+
+  const boneLengths = calibrateBoneLengths(work);
+  const outliers = rejectJointOutliers(work, boneLengths.torso, fps);
+  const maxGap = Math.max(8, Math.round(fps * 0.75));
+
+  // 1. Interpolación angular primero en oclusiones cortas (conserva el arco propio de cada brazo)
+  let interpolated = 0;
+  for (const [par, ch, group] of BONE_CHAINS) {
+    interpolated += angularInterpolateChain(work, par, ch, boneLengths[group], reconstructed, maxGap);
+  }
+  // 2. Espejado bilateral para oclusiones largas o totales del lado lejano en vistas laterales
+  const mirrored = applyBilateralMirroring(work, boneLengths, reconstructed);
+  // 3. Proyección de longitud ósea constante padre -> hijo
+  const projected = enforceBoneLengths(work, boneLengths, reconstructed, 0.16);
+  // 4. Suavizado bidireccional Savitzky-Golay (fase cero, sin lag)
+  zeroPhaseSmoothPoses(work, fps);
+  // 5. Re-proyección ligera final
+  enforceBoneLengths(work, boneLengths, reconstructed, 0.14);
+
+  return {
+    poses: work,
+    reconstructed: reconstructed.map((s) => [...s].sort((a, b) => a - b)),
+    stats: {
+      calibrated_lengths: boneLengths,
+      outliers_rejected: outliers,
+      limbs_mirrored: mirrored,
+      joints_angularly_interpolated: interpolated,
+      bone_projections: projected,
+      reconstructed_frames: reconstructed.filter((s) => s.size > 0).length,
+    },
+  };
+}
+
 // ---------- Geometría y ángulos ----------
-function angleDeg(a, b, c) {
-  const vax = a[0] - b[0], vay = a[1] - b[1];
-  const vcx = c[0] - b[0], vcy = c[1] - b[1];
-  const na = Math.hypot(vax, vay), nc = Math.hypot(vcx, vcy);
+function angleDeg(a, b, c, use3d = false) {
+  const vax = a[0] - b[0], vay = a[1] - b[1], vaz = use3d ? (a[2] ?? 0) - (b[2] ?? 0) : 0;
+  const vcx = c[0] - b[0], vcy = c[1] - b[1], vcz = use3d ? (c[2] ?? 0) - (b[2] ?? 0) : 0;
+  const na = Math.hypot(vax, vay, vaz), nc = Math.hypot(vcx, vcy, vcz);
   if (na < 1e-8 || nc < 1e-8) return 0;
-  return (Math.acos(clamp((vax * vcx + vay * vcy) / (na * nc), -1, 1)) * 180) / Math.PI;
+  return (Math.acos(clamp((vax * vcx + vay * vcy + vaz * vcz) / (na * nc), -1, 1)) * 180) / Math.PI;
 }
 function angleFromVertical(bot, top) {
   const dx = top[0] - bot[0], dy = bot[1] - top[1];
@@ -352,7 +628,7 @@ export function computeViewPlane(pose) {
   return shDx / torso >= 0.42 ? "frontal" : "lateral";
 }
 
-export function computeFrameAngles(pose) {
+export function computeFrameAngles(pose, worldPose = null) {
   const ls = pose[LM.LEFT_SHOULDER], rs = pose[LM.RIGHT_SHOULDER];
   const le = pose[LM.LEFT_ELBOW], re = pose[LM.RIGHT_ELBOW];
   const lw = pose[LM.LEFT_WRIST], rw = pose[LM.RIGHT_WRIST];
@@ -370,10 +646,24 @@ export function computeFrameAngles(pose) {
   const visR = mean([rs[3], rh[3], rk[3], ra[3]].map((x) => x ?? 1));
   const avgLR = (l, r) => (view === "lateral" && visL > visR + 0.25 ? l : view === "lateral" && visR > visL + 0.25 ? r : 0.5 * (l + r));
 
-  const kneeL = angleDeg(lh, lk, la), kneeR = angleDeg(rh, rk, ra);
-  const hipL = angleDeg(ls, lh, lk), hipR = angleDeg(rs, rh, rk);
-  const elbowL = angleDeg(ls, le, lw), elbowR = angleDeg(rs, re, rw);
-  const shoulderL = angleDeg(lh, ls, le), shoulderR = angleDeg(rh, rs, re);
+  const smartAngle = (iA, iB, iC) => {
+    const a2d = angleDeg(pose[iA], pose[iB], pose[iC], false);
+    if (!worldPose || worldPose.length < 33) return a2d;
+    const minV = Math.min(pose[iA][3] ?? 1, pose[iB][3] ?? 1, pose[iC][3] ?? 1);
+    if (minV < 0.52) return a2d;
+    const a3d = angleDeg(worldPose[iA], worldPose[iB], worldPose[iC], true);
+    const w3d = minV >= 0.72 ? 0.72 : 0.45;
+    return a3d * w3d + a2d * (1 - w3d);
+  };
+
+  const kneeL = smartAngle(LM.LEFT_HIP, LM.LEFT_KNEE, LM.LEFT_ANKLE);
+  const kneeR = smartAngle(LM.RIGHT_HIP, LM.RIGHT_KNEE, LM.RIGHT_ANKLE);
+  const hipL = smartAngle(LM.LEFT_SHOULDER, LM.LEFT_HIP, LM.LEFT_KNEE);
+  const hipR = smartAngle(LM.RIGHT_SHOULDER, LM.RIGHT_HIP, LM.RIGHT_KNEE);
+  const elbowL = smartAngle(LM.LEFT_SHOULDER, LM.LEFT_ELBOW, LM.LEFT_WRIST);
+  const elbowR = smartAngle(LM.RIGHT_SHOULDER, LM.RIGHT_ELBOW, LM.RIGHT_WRIST);
+  const shoulderL = smartAngle(LM.LEFT_HIP, LM.LEFT_SHOULDER, LM.LEFT_ELBOW);
+  const shoulderR = smartAngle(LM.RIGHT_HIP, LM.RIGHT_SHOULDER, LM.RIGHT_ELBOW);
   const plankL = angleDeg(ls, lh, la), plankR = angleDeg(rs, rh, ra);
 
   const ankleW = Math.max(Math.abs(la[0] - ra[0]), 1e-4);
@@ -394,6 +684,8 @@ export function computeFrameAngles(pose) {
     mid_hip_x: midHip[0], mid_hip_y: midHip[1],
     mid_sh_x: midSh[0], mid_sh_y: midSh[1],
     wrist_y: avgLR(lw[1], rw[1]),
+    wrist_x: avgLR(lw[0], rw[0]),
+    torso_len: torsoLen,
     wrist_above_shoulder: avgLR(ls[1] - lw[1], rs[1] - rw[1]) / torsoLen,
     symmetry_knee: Math.max(0, 100 - Math.abs(kneeL - kneeR) * 2.2),
     symmetry_elbow: Math.max(0, 100 - Math.abs(elbowL - elbowR) * 2.2),
@@ -440,6 +732,23 @@ export const EXERCISES = {
         if (mr < 0.78) f.push({ code: "squat_valgus", title_es: "Valgo de rodilla", detail_es: `Anchura entre rodillas bajó al ${Math.round(mr * 100)}% de los tobillos.`, cue_es: "Empuja activamente las rodillas hacia fuera.", severity: "error", penalty: 20, body_groups: ["muslo", "pantorrilla"], comp: { glutes: -0.2 } });
       }
       if (r.eccentric_s < 0.85) f.push({ code: "squat_fast_drop", title_es: "Descenso demasiado rápido", detail_es: `Bajada de ${r.eccentric_s}s; controla entre 1.5–3s.`, cue_es: "Baja más controlado para proteger las rodillas.", severity: "warning", penalty: 8, body_groups: [] });
+      const asc = frames.slice(r.peak_local_idx);
+      if (asc.length >= 5) {
+        const earlyEnd = Math.max(2, Math.floor(asc.length * 0.42));
+        const torsoBot = asc[0].angles.torso_tilt;
+        const torsoEarlyMax = Math.max(...asc.slice(0, earlyEnd).map((x) => x.angles.torso_tilt));
+        if (torsoEarlyMax - torsoBot >= 9.5) {
+          f.push({ code: "squat_hips_rise_early", title_es: "La cadera sube antes que los hombros", detail_es: `Al iniciar la subida, el tronco se inclinó ${Math.round(torsoEarlyMax - torsoBot)}° extra antes de extenderse.`, cue_es: "Empuja el suelo manteniendo pecho y cadera subiendo al mismo ritmo en el primer tercio.", severity: "error", penalty: 14, body_groups: ["tronco", "muslo"], comp: { lower_back: 0.35 } });
+        }
+      }
+      if (peakF.view_plane === "lateral" && frames.length >= 5) {
+        const xs = frames.map((x) => x.angles.wrist_x);
+        const torsoL = Math.max(median(frames.map((x) => x.angles.torso_len)), 0.08);
+        const driftRatio = (Math.max(...xs) - Math.min(...xs)) / torsoL;
+        if (driftRatio > 0.34) {
+          f.push({ code: "squat_bar_drift", title_es: "Trayectoria horizontal inestable", detail_es: `Las muñecas/barra se desplazaron ${Math.round(driftRatio * 100)}% del largo del tronco en horizontal.`, cue_es: "Mantén el peso centrado sobre la mitad del pie buscando una línea vertical recta.", severity: "warning", penalty: 8, body_groups: ["brazo", "tronco"] });
+        }
+      }
       return f;
     },
   },
@@ -488,6 +797,15 @@ export const EXERCISES = {
       if (r.peak_angle > 110) f.push({ code: "dl_shallow_hinge", title_es: "Bisagra de cadera corta", detail_es: `La cadera solo cerró hasta ${Math.round(r.peak_angle)}°.`, cue_es: "Lleva la cadera atrás con la barra pegada a muslos y espinillas.", severity: "error", penalty: 20, body_groups: ["tronco", "muslo"] });
       if (maxT > 78) f.push({ code: "dl_excess_lean", title_es: "Tronco casi horizontal", detail_es: `Inclinación de ${Math.round(maxT)}°.`, cue_es: "Mantén la espalda neutra sin redondear la zona lumbar.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { lower_back: 0.4 } });
       if (endH < 160) f.push({ code: "dl_incomplete_lockout", title_es: "Bloqueo de cadera incompleto", detail_es: `Cadera terminó en ${Math.round(endH)}°.`, cue_es: "Aprieta glúteos arriba sin hiperextender la espalda.", severity: "warning", penalty: 10, body_groups: ["tronco", "muslo"] });
+      const asc = frames.slice(r.peak_local_idx);
+      if (asc.length >= 5) {
+        const earlyEnd = Math.max(2, Math.floor(asc.length * 0.42));
+        const torsoBot = asc[0].angles.torso_tilt;
+        const torsoEarlyMax = Math.max(...asc.slice(0, earlyEnd).map((x) => x.angles.torso_tilt));
+        if (torsoEarlyMax - torsoBot >= 9.0) {
+          f.push({ code: "dl_hips_rise_early", title_es: "Caderas suben antes que la espalda", detail_es: `El tronco se inclinó ${Math.round(torsoEarlyMax - torsoBot)}° extra al despegar.`, cue_es: "Empuja el suelo con las piernas manteniendo el pecho firme para no tirar primero con la lumbar.", severity: "error", penalty: 14, body_groups: ["tronco"], comp: { lower_back: 0.35 } });
+        }
+      }
       return f;
     },
   },
@@ -833,21 +1151,29 @@ function estimateFatigue(reps, frames, spec) {
     const conS = Math.max(r.concentric_s, 0.15);
     const seg = spec.phase_direction === "decreasing" ? frames.slice(r.peak_idx, r.end_idx + 1) : frames.slice(r.start_idx, r.peak_idx + 1);
     const stick = hasStickingPoint(seg.map((f) => f.angles[spec.primary_angle]), seg.map((f) => f.t), spec.phase_direction);
+    // Velocidad lineal normalizada por largo de tronco (invariante al zoom)
+    const torsoL = Math.max(median(seg.map((f) => f.angles.torso_len)), 0.08);
+    const yKey = ["squat", "deadlift", "lunge", "pullup"].includes(spec.id) ? "mid_hip_y" : "wrist_y";
+    const linDisp = seg.length >= 2 ? Math.abs(seg[seg.length - 1].angles[yKey] - seg[0].angles[yKey]) / torsoL : 0;
+    const linVel = linDisp / conS;
     const endA = frames[r.end_idx].angles[spec.primary_angle], startA = frames[r.start_idx].angles[spec.primary_angle];
     const failed = spec.phase_direction === "decreasing"
       ? endA < spec.start_angle_ideal - 28 && endA < startA - 18
       : endA > spec.start_angle_ideal + 28 && endA > startA + 18;
-    return { rep: r.rep, vel: r.rom_deg / conS, conS, depth: r.depth_pct, form: r.form_score, stick, failed };
+    return { rep: r.rep, vel: r.rom_deg / conS, linVel, conS, depth: r.depth_pct, form: r.form_score, stick, failed };
   });
 
   const ref = raw.slice(0, Math.min(2, raw.length));
   const bestVel = Math.max(...ref.map((x) => x.vel), 1e-4);
+  const bestLin = Math.max(...ref.map((x) => x.linVel), 1e-4);
   const fastCon = Math.min(...ref.map((x) => x.conS), 0.15);
   const bestDepth = Math.max(...ref.map((x) => x.depth));
   const bestForm = Math.max(...ref.map((x) => x.form));
 
   const perRep = raw.map((x, idx) => {
-    const vLoss = Math.max(0, (1 - x.vel / bestVel) * 100);
+    const angLoss = Math.max(0, (1 - x.vel / bestVel) * 100);
+    const linLoss = Math.max(0, (1 - x.linVel / bestLin) * 100);
+    const vLoss = bestLin > 0.12 ? angLoss * 0.6 + linLoss * 0.4 : angLoss;
     const slow = Math.max(0, (x.conS / fastCon - 1) * 100);
     const dDrop = Math.max(0, bestDepth - x.depth);
     const fDrop = Math.max(0, bestForm - x.form);
@@ -863,6 +1189,7 @@ function estimateFatigue(reps, frames, spec) {
     const grind = clamp(vLoss * 1.45 + dDrop * 1.1 + fDrop * 0.8 + (x.stick ? 18 : 0), 0, 100);
     return {
       rep: x.rep, con_vel_deg_s: Math.round(x.vel * 10) / 10,
+      lin_vel_torso_s: Math.round(x.linVel * 100) / 100,
       velocity_loss_pct: Math.round(vLoss * 10) / 10, concentric_s: Math.round(x.conS * 100) / 100,
       slowdown_pct: Math.round(slow * 10) / 10, depth_pct: Math.round(x.depth * 10) / 10,
       form_score: Math.round(x.form * 10) / 10, sticking_point: x.stick,
@@ -919,11 +1246,19 @@ function estimateFatigue(reps, frames, spec) {
 // ---------- Analizador principal ----------
 export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto", videoMeta = {}) {
   if (!poses.length) throw new Error("No se detectaron poses válidas.");
+  const worldPoses = videoMeta.world_poses || [];
+  const reconList = videoMeta.reconstructed_joints || [];
   const frames = poses.map((pose, idx) => {
-    const angles = computeFrameAngles(pose);
+    const wp = idx < worldPoses.length ? worldPoses[idx] : null;
+    const angles = computeFrameAngles(pose, wp);
     const view = computeViewPlane(pose);
     const sym = view === "lateral" ? null : mean([angles.symmetry_knee, angles.symmetry_elbow, angles.symmetry_hip, angles.symmetry_shoulder]);
-    return { idx, t: Math.round(timestamps[idx] * 10000) / 10000, view_plane: view, symmetry: sym === null ? null : Math.round(sym * 10) / 10, angles, landmarks: pose, phase: "Preparación", rep: null, fault_groups: [] };
+    return {
+      idx, t: Math.round(timestamps[idx] * 10000) / 10000, view_plane: view,
+      symmetry: sym === null ? null : Math.round(sym * 10) / 10, angles, landmarks: pose,
+      reconstructed_joints: idx < reconList.length && Array.isArray(reconList[idx]) ? reconList[idx] : [],
+      phase: "Preparación", rep: null, fault_groups: [],
+    };
   });
 
   let spec, wasAuto = false, detConf = 1.0, candidates = [], reasons = [];
@@ -1053,8 +1388,32 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
   const fatigue = estimateFatigue(repsOut, frames, spec);
   const verdict = avgForm >= 85 ? ["Forma excelente", "good"] : avgForm >= 70 ? ["Forma aceptable (con ajustes)", "warning"] : ["Forma a corregir", "error"];
 
+  // Plantilla personal "VS tu mejor repetición"
+  let bestRepNum = null;
+  let bestRepCurve = [];
+  let consistencyPct = null;
+  if (repsOut.length && curvesPrim.length === repsOut.length) {
+    let bestIdx = 0;
+    for (let i = 1; i < repsOut.length; i++) {
+      if (repsOut[i].form_score > repsOut[bestIdx].form_score ||
+          (repsOut[i].form_score === repsOut[bestIdx].form_score && repsOut[i].depth_pct > repsOut[bestIdx].depth_pct)) {
+        bestIdx = i;
+      }
+    }
+    bestRepNum = repsOut[bestIdx].rep;
+    bestRepCurve = curvesPrim[bestIdx];
+    if (repsOut.length >= 2) {
+      const rmses = curvesPrim
+        .filter((_, i) => i !== bestIdx)
+        .map((c) => Math.sqrt(mean(c.map((v, k) => (v - bestRepCurve[k]) ** 2))));
+      consistencyPct = Math.round(clamp(100 - mean(rmses) * 1.6, 0, 100) * 10) / 10;
+    } else {
+      consistencyPct = 100.0;
+    }
+  }
+
   return {
-    schema_version: "1.1-web",
+    schema_version: "1.2-web",
     meta: {
       fps: Math.round(fps * 100) / 100,
       frame_count: frames.length,
@@ -1066,6 +1425,7 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
       is_demo: Boolean(videoMeta.is_demo),
       detection_rate: videoMeta.detection_rate ?? 100,
       isolation: videoMeta.isolation || null,
+      refinement: videoMeta.refinement || null,
     },
     exercise: {
       id: spec.id, name_es: spec.name_es, category: spec.category,
@@ -1083,11 +1443,13 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
       avg_concentric_s: repsOut.length ? Math.round(mean(repsOut.map((r) => r.concentric_s)) * 100) / 100 : 0,
       curve_match_pct: Math.round(clamp(100 - rmse * 1.45, 0, 100) * 10) / 10,
       rmse_deg: Math.round(rmse * 10) / 10,
+      best_rep_num: bestRepNum,
+      consistency_pct: consistencyPct,
       rir_estimate: fatigue.rir_estimate, rir_range_label: fatigue.rir_range_label,
       disclaimer_es: "Estimación biomecánica geométrica basada en vídeo. Los porcentajes musculares no sustituyen una medición EMG clínica.",
     },
     fatigue,
-    curves: { ideal_primary: idealCurve, actual_primary: actualMean },
+    curves: { ideal_primary: idealCurve, actual_primary: actualMean, best_rep_primary: bestRepCurve },
     muscles,
     reps: repsOut,
     issues,

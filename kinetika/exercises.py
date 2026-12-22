@@ -171,6 +171,41 @@ def _check_squat(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResult]:
             body_groups=[],
         ))
 
+    # Subida prematura de cadera (estilo "Good Morning" al iniciar la concéntrica)
+    pk_i = rep_stats["peak_local_idx"]
+    asc_frames = frames[pk_i:]
+    if len(asc_frames) >= 5:
+        early_end = max(2, int(len(asc_frames) * 0.42))
+        torso_at_bottom = asc_frames[0]["angles"]["torso_tilt"]
+        torso_early_max = max(f["angles"]["torso_tilt"] for f in asc_frames[:early_end])
+        if torso_early_max - torso_at_bottom >= 9.5:
+            faults.append(FaultCheckResult(
+                code="squat_hips_rise_early",
+                title_es="La cadera sube antes que los hombros",
+                detail_es=f"Al iniciar la subida, el tronco se inclinó {torso_early_max - torso_at_bottom:.0f}° extra antes de extenderse.",
+                cue_es="Empuja el suelo manteniendo pecho y cadera subiendo al mismo ritmo en el primer tercio.",
+                severity="error",
+                penalty=14,
+                body_groups=["tronco", "muslo"],
+                compensatory_muscles={"lower_back": 0.35},
+            ))
+
+    # Desplazamiento horizontal excesivo de muñecas/barra respecto al pie en vista lateral
+    if view == "lateral" and len(frames) >= 5:
+        xs = [f["angles"]["wrist_x"] for f in frames]
+        torso_l = max(float(np.median([f["angles"]["torso_len"] for f in frames])), 0.08)
+        drift_ratio = (max(xs) - min(xs)) / torso_l
+        if drift_ratio > 0.34:
+            faults.append(FaultCheckResult(
+                code="squat_bar_drift",
+                title_es="Trayectoria horizontal inestable",
+                detail_es=f"Las muñecas/barra se desplazaron {drift_ratio*100:.0f}% del largo del tronco en horizontal.",
+                cue_es="Mantén el peso centrado sobre la mitad del pie buscando una línea vertical recta.",
+                severity="warning",
+                penalty=8,
+                body_groups=["brazo", "tronco"],
+            ))
+
     return faults
 
 
@@ -251,6 +286,23 @@ def _check_deadlift(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResul
             penalty=10,
             body_groups=["tronco", "muslo"],
         ))
+    pk_i = rep_stats["peak_local_idx"]
+    asc_frames = frames[pk_i:]
+    if len(asc_frames) >= 5:
+        early_end = max(2, int(len(asc_frames) * 0.42))
+        torso_at_bottom = asc_frames[0]["angles"]["torso_tilt"]
+        torso_early_max = max(f["angles"]["torso_tilt"] for f in asc_frames[:early_end])
+        if torso_early_max - torso_at_bottom >= 9.0:
+            faults.append(FaultCheckResult(
+                code="dl_hips_rise_early",
+                title_es="Caderas suben antes que la espalda",
+                detail_es=f"El tronco se inclinó {torso_early_max - torso_at_bottom:.0f}° extra al despegar.",
+                cue_es="Empuja el suelo con las piernas manteniendo el pecho firme para no tirar primero con la lumbar.",
+                severity="error",
+                penalty=14,
+                body_groups=["tronco"],
+                compensatory_muscles={"lower_back": 0.35},
+            ))
     return faults
 
 

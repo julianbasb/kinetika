@@ -93,8 +93,12 @@ def compute_view_plane(pose: np.ndarray) -> str:
     return "frontal" if ratio >= 0.42 else "lateral"
 
 
-def compute_frame_angles(pose: np.ndarray) -> Dict[str, float]:
-    """Calcula el conjunto completo de ángulos biomecánicos para un frame (33, 4)."""
+def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = None) -> Dict[str, float]:
+    """
+    Calcula el conjunto completo de ángulos biomecánicos para un frame (33, 4).
+    Cuando se dispone de 'world_pose' (coordenadas métricas 3D de MediaPipe), usa ángulos 3D
+    para rodilla, cadera, codo y hombro evitando distorsiones de perspectiva en vistas 45°/oblicuas.
+    """
     ls, rs = pose[lm.LEFT_SHOULDER], pose[lm.RIGHT_SHOULDER]
     le, re = pose[lm.LEFT_ELBOW], pose[lm.RIGHT_ELBOW]
     lw, rw = pose[lm.LEFT_WRIST], pose[lm.RIGHT_WRIST]
@@ -107,14 +111,26 @@ def compute_frame_angles(pose: np.ndarray) -> Dict[str, float]:
     mid_hip = midpoint(lh, rh)
     mid_ear = midpoint(pose[lm.LEFT_EAR], pose[lm.RIGHT_EAR])
 
-    knee_l = angle_between_points(lh, lk, la)
-    knee_r = angle_between_points(rh, rk, ra)
-    hip_l = angle_between_points(ls, lh, lk)
-    hip_r = angle_between_points(rs, rh, rk)
-    elbow_l = angle_between_points(ls, le, lw)
-    elbow_r = angle_between_points(rs, re, rw)
-    shoulder_l = angle_between_points(lh, ls, le)
-    shoulder_r = angle_between_points(rh, rs, re)
+    def smart_angle(i_a: int, i_b: int, i_c: int) -> float:
+        a2d = angle_between_points(pose[i_a], pose[i_b], pose[i_c], use_3d=False)
+        if world_pose is None or world_pose.shape[0] < 33:
+            return a2d
+        min_v = min(float(pose[i_a, 3]), float(pose[i_b, 3]), float(pose[i_c, 3]))
+        if min_v < 0.52:
+            return a2d
+        a3d = angle_between_points(world_pose[i_a], world_pose[i_b], world_pose[i_c], use_3d=True)
+        # Mezcla suave ponderada por confianza (en vistas oblicuas domina el 3D)
+        w3d = 0.72 if min_v >= 0.72 else 0.45
+        return a3d * w3d + a2d * (1.0 - w3d)
+
+    knee_l = smart_angle(lm.LEFT_HIP, lm.LEFT_KNEE, lm.LEFT_ANKLE)
+    knee_r = smart_angle(lm.RIGHT_HIP, lm.RIGHT_KNEE, lm.RIGHT_ANKLE)
+    hip_l = smart_angle(lm.LEFT_SHOULDER, lm.LEFT_HIP, lm.LEFT_KNEE)
+    hip_r = smart_angle(lm.RIGHT_SHOULDER, lm.RIGHT_HIP, lm.RIGHT_KNEE)
+    elbow_l = smart_angle(lm.LEFT_SHOULDER, lm.LEFT_ELBOW, lm.LEFT_WRIST)
+    elbow_r = smart_angle(lm.RIGHT_SHOULDER, lm.RIGHT_ELBOW, lm.RIGHT_WRIST)
+    shoulder_l = smart_angle(lm.LEFT_HIP, lm.LEFT_SHOULDER, lm.LEFT_ELBOW)
+    shoulder_r = smart_angle(lm.RIGHT_HIP, lm.RIGHT_SHOULDER, lm.RIGHT_ELBOW)
     ankle_l = angle_between_points(lk, la, lf)
     ankle_r = angle_between_points(rk, ra, rf)
 
