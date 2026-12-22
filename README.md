@@ -1,6 +1,6 @@
 # Kinétika — Estimación de pose y análisis biomecánico de gimnasio
 
-Sistema completo para analizar vídeos de ejercicios de gimnasio: detecta automáticamente las 33 articulaciones corporales con **MediaPipe Pose Landmarker**, dibuja un **esqueleto de palitos** diferenciado (brazos, antebrazos, muslos, pantorrillas, pies, tronco y cabeza), traza **estelas de movimiento**, mide ángulos articulares y compara la ejecución frente a una **referencia técnica ideal**.
+Sistema completo para analizar vídeos de ejercicios de gimnasio: detecta automáticamente las 33 articulaciones corporales con **MediaPipe Pose Landmarker**, dibuja un **esqueleto** diferenciado (brazos, antebrazos, muslos, pantorrillas, pies, tronco y cabeza), traza **estelas de movimiento**, mide ángulos articulares y compara la ejecución frente a una **referencia técnica ideal**.
 
 ## Demo en vivo (GitHub Pages)
 
