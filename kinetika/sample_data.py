@@ -332,6 +332,98 @@ def _pose_lateral_raise(s: float, faulty: bool = False) -> np.ndarray:
     return p
 
 
+def _pose_cable_row(s: float, faulty: bool = False, seated: bool = True) -> np.ndarray:
+    """Remo horizontal en polea/máquina (sentado o de pie, perfil lateral derecho)."""
+    p = _make_empty_pose()
+    if seated:
+        hip_r = np.array([0.42, 0.62, -0.02, 0.98])
+        hip_l = np.array([0.40, 0.62, 0.02, 0.90])
+        knee_r = _place_bone(hip_r, 0.22, 88.0)   # muslo horizontal sentado
+        knee_l = _place_bone(hip_l, 0.22, 88.0)
+        ankle_r = _place_bone(knee_r, 0.21, 174.0)
+        ankle_l = _place_bone(knee_l, 0.21, 174.0)
+    else:
+        ankle_r = np.array([0.44, 0.87, -0.02, 0.98])
+        ankle_l = np.array([0.42, 0.87, 0.02, 0.90])
+        knee_r = _place_bone(ankle_r, 0.21, 6.0)
+        knee_l = _place_bone(ankle_l, 0.21, 6.0)
+        hip_r = _place_bone(knee_r, 0.22, -6.0)
+        hip_l = _place_bone(knee_l, 0.22, -6.0)
+
+    # Torso erguido estable (en fallo se balancea hacia atrás 28°)
+    torso_ang = 8.0 - (26.0 * s if faulty else 3.0 * s)
+    sh_r = _place_bone(hip_r, 0.26, torso_ang)
+    sh_l = _place_bone(hip_l, 0.26, torso_ang)
+
+    # Húmero pasa de apuntar al frente (~96°) a retraerse detrás del torso (~194°)
+    upper_ang = 96.0 + ((58.0 if faulty else 98.0) * s)
+    # Antebrazo permanece casi horizontal hacia el cable
+    forearm_ang = 90.0 + ((8.0 if faulty else 2.0) * s)
+
+    el_r = _place_bone(sh_r, 0.145, upper_ang)
+    el_l = _place_bone(sh_l, 0.145, upper_ang)
+    wr_r = _place_bone(el_r, 0.138, forearm_ang)
+    wr_l = _place_bone(el_l, 0.138, forearm_ang)
+
+    nose = _place_bone(sh_r, 0.095, torso_ang * 0.5)
+    nose[0] += 0.015
+    p[lm.LEFT_SHOULDER], p[lm.RIGHT_SHOULDER] = sh_l, sh_r
+    p[lm.LEFT_ELBOW], p[lm.RIGHT_ELBOW] = el_l, el_r
+    p[lm.LEFT_WRIST], p[lm.RIGHT_WRIST] = wr_l, wr_r
+    p[lm.LEFT_INDEX] = _place_bone(wr_l, 0.032, forearm_ang)
+    p[lm.RIGHT_INDEX] = _place_bone(wr_r, 0.032, forearm_ang)
+    p[lm.LEFT_HIP], p[lm.RIGHT_HIP] = hip_l, hip_r
+    p[lm.LEFT_KNEE], p[lm.RIGHT_KNEE] = knee_l, knee_r
+    p[lm.LEFT_ANKLE], p[lm.RIGHT_ANKLE] = ankle_l, ankle_r
+    p[lm.LEFT_HEEL] = ankle_l + np.array([-0.025, 0.02, 0.0, 0.0])
+    p[lm.RIGHT_HEEL] = ankle_r + np.array([-0.025, 0.02, 0.0, 0.0])
+    p[lm.LEFT_FOOT_INDEX] = ankle_l + np.array([0.065, 0.022, 0.0, 0.0])
+    p[lm.RIGHT_FOOT_INDEX] = ankle_r + np.array([0.065, 0.022, 0.0, 0.0])
+    p[lm.NOSE] = nose
+    p[lm.LEFT_EAR] = nose + np.array([-0.025, 0.004, 0.02, 0.0])
+    p[lm.RIGHT_EAR] = nose + np.array([-0.02, 0.004, -0.02, 0.0])
+    return p
+
+
+def _pose_row(s: float, faulty: bool = False) -> np.ndarray:
+    """Remo inclinado con barra/mancuernas (torso ~52°)."""
+    p = _make_empty_pose()
+    ankle_r = np.array([0.48, 0.87, -0.02, 0.98])
+    ankle_l = np.array([0.46, 0.87, 0.02, 0.90])
+    knee_r = _place_bone(ankle_r, 0.21, 10.0)
+    knee_l = _place_bone(ankle_l, 0.21, 10.0)
+    hip_r = _place_bone(knee_r, 0.22, -22.0)
+    hip_l = _place_bone(knee_l, 0.22, -22.0)
+    torso_ang = 52.0 - (20.0 * s if faulty else 2.0 * s)
+    sh_r = _place_bone(hip_r, 0.26, torso_ang)
+    sh_l = _place_bone(hip_l, 0.26, torso_ang)
+
+    upper_ang = 176.0 + ((44.0 if faulty else 76.0) * s)
+    forearm_ang = 176.0 - (22.0 * s)
+    el_r = _place_bone(sh_r, 0.145, upper_ang)
+    el_l = _place_bone(sh_l, 0.145, upper_ang)
+    wr_r = _place_bone(el_r, 0.138, forearm_ang)
+    wr_l = _place_bone(el_l, 0.138, forearm_ang)
+
+    nose = _place_bone(sh_r, 0.095, torso_ang * 0.8)
+    p[lm.LEFT_SHOULDER], p[lm.RIGHT_SHOULDER] = sh_l, sh_r
+    p[lm.LEFT_ELBOW], p[lm.RIGHT_ELBOW] = el_l, el_r
+    p[lm.LEFT_WRIST], p[lm.RIGHT_WRIST] = wr_l, wr_r
+    p[lm.LEFT_INDEX] = _place_bone(wr_l, 0.032, forearm_ang)
+    p[lm.RIGHT_INDEX] = _place_bone(wr_r, 0.032, forearm_ang)
+    p[lm.LEFT_HIP], p[lm.RIGHT_HIP] = hip_l, hip_r
+    p[lm.LEFT_KNEE], p[lm.RIGHT_KNEE] = knee_l, knee_r
+    p[lm.LEFT_ANKLE], p[lm.RIGHT_ANKLE] = ankle_l, ankle_r
+    p[lm.LEFT_HEEL] = ankle_l + np.array([-0.03, 0.022, 0.0, 0.0])
+    p[lm.RIGHT_HEEL] = ankle_r + np.array([-0.03, 0.022, 0.0, 0.0])
+    p[lm.LEFT_FOOT_INDEX] = ankle_l + np.array([0.07, 0.024, 0.0, 0.0])
+    p[lm.RIGHT_FOOT_INDEX] = ankle_r + np.array([0.07, 0.024, 0.0, 0.0])
+    p[lm.NOSE] = nose
+    p[lm.LEFT_EAR] = nose + np.array([-0.02, 0.006, 0.02, 0.0])
+    p[lm.RIGHT_EAR] = nose + np.array([-0.015, 0.006, -0.02, 0.0])
+    return p
+
+
 POSE_BUILDERS = {
     "squat": _pose_squat,
     "deadlift": _pose_deadlift,
@@ -340,6 +432,8 @@ POSE_BUILDERS = {
     "overhead_press": _pose_overhead_press,
     "lunge": _pose_lunge,
     "lateral_raise": _pose_lateral_raise,
+    "row": _pose_row,
+    "cable_row": _pose_cable_row,
 }
 
 

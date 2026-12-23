@@ -178,6 +178,18 @@ def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = No
             return v_r
         return 0.5 * (v_l + v_r)
 
+    vis_arm_l = float(np.mean([ls[3], le[3], lw[3]]))
+    vis_arm_r = float(np.mean([rs[3], re[3], rw[3]]))
+    el_z_l = el_z_r = wr_z_l = wr_z_r = 0.0
+    if world_pose is not None and world_pose.shape[0] >= 33:
+        w_mid_sh = 0.5 * (world_pose[lm.LEFT_SHOULDER, :3] + world_pose[lm.RIGHT_SHOULDER, :3])
+        w_mid_hip = 0.5 * (world_pose[lm.LEFT_HIP, :3] + world_pose[lm.RIGHT_HIP, :3])
+        w_torso = max(float(np.linalg.norm(w_mid_sh - w_mid_hip)), 1e-4)
+        el_z_l = float(world_pose[lm.LEFT_ELBOW, 2] - world_pose[lm.LEFT_SHOULDER, 2]) / w_torso
+        el_z_r = float(world_pose[lm.RIGHT_ELBOW, 2] - world_pose[lm.RIGHT_SHOULDER, 2]) / w_torso
+        wr_z_l = float(world_pose[lm.LEFT_WRIST, 2] - world_pose[lm.LEFT_SHOULDER, 2]) / w_torso
+        wr_z_r = float(world_pose[lm.RIGHT_WRIST, 2] - world_pose[lm.RIGHT_SHOULDER, 2]) / w_torso
+
     return {
         "knee_l": knee_l,
         "knee_r": knee_r,
@@ -215,6 +227,21 @@ def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = No
         "knee_y": avg_lr(float(lk[1]), float(rk[1])),
         "ankle_y": avg_lr(float(la[1]), float(ra[1])),
         "wrist_above_shoulder": avg_lr(float(ls[1] - lw[1]), float(rs[1] - rw[1])) / torso_len,
+        "wrist_above_hip": avg_lr(float(lh[1] - lw[1]), float(rh[1] - rw[1])) / torso_len,
+        "el_rel_sh_x_l": float(le[0] - ls[0]) / torso_len,
+        "el_rel_sh_y_l": float(le[1] - ls[1]) / torso_len,
+        "el_rel_sh_x_r": float(re[0] - rs[0]) / torso_len,
+        "el_rel_sh_y_r": float(re[1] - rs[1]) / torso_len,
+        "wr_rel_sh_x_l": float(lw[0] - ls[0]) / torso_len,
+        "wr_rel_sh_y_l": float(lw[1] - ls[1]) / torso_len,
+        "wr_rel_sh_x_r": float(rw[0] - rs[0]) / torso_len,
+        "wr_rel_sh_y_r": float(rw[1] - rs[1]) / torso_len,
+        "el_rel_sh_z_l": el_z_l,
+        "el_rel_sh_z_r": el_z_r,
+        "wr_rel_sh_z_l": wr_z_l,
+        "wr_rel_sh_z_r": wr_z_r,
+        "vis_arm_l": vis_arm_l,
+        "vis_arm_r": vis_arm_r,
         "torso_len": torso_len,
         "symmetry_knee": max(0.0, 100.0 - abs(knee_l - knee_r) * 2.2),
         "symmetry_elbow": max(0.0, 100.0 - abs(elbow_l - elbow_r) * 2.2),

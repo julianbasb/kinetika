@@ -272,3 +272,104 @@ def test_squat_hips_rise_early_and_best_rep_template():
     assert any("lin_vel_torso_s" in x for x in rep["fatigue"]["per_rep_fatigue"])
     json.dumps(rep)
 
+
+def test_cable_row_vs_bicep_curl_variants():
+    from kinetika import landmarks as lm
+    from kinetika.sample_data import _pose_cable_row
+
+    def seq_from_builder(fn, reps=2, fps=20.0):
+        poses, ts, t, dt = [], [], 0.0, 1.0 / fps
+        for _ in range(6):
+            poses.append(fn(0.0)); ts.append(t); t += dt
+        for _ in range(reps):
+            for k in range(int(2.2 * fps)):
+                u = k / max(int(2.2 * fps) - 1, 1)
+                s = 0.5 * (1.0 - np.cos(2.0 * np.pi * u))
+                poses.append(fn(float(s))); ts.append(t); t += dt
+            for _ in range(4):
+                poses.append(fn(0.0)); ts.append(t); t += dt
+        return poses, ts
+
+    # 1. Remo en polea sentado ideal -> cable_row (no curl, sin penalizar torso erguido)
+    p_seat, t_seat = seq_from_builder(lambda s: _pose_cable_row(s, faulty=False, seated=True))
+    r_seat = analyze_pose_sequence(p_seat, t_seat, fps=20.0, exercise_id="auto")
+    assert r_seat["exercise"]["id"] == "cable_row", r_seat["exercise"]
+    assert r_seat["summary"]["form_score"] >= 85.0
+    assert r_seat["summary"]["valid_reps"] >= 2
+    assert all(i["code"] != "row_too_upright" for i in r_seat["issues"])
+
+    # 2. Remo en polea sentado con balanceo y tirón corto -> sigue siendo cable_row
+    p_fault, t_fault = seq_from_builder(lambda s: _pose_cable_row(s, faulty=True, seated=True))
+    r_fault = analyze_pose_sequence(p_fault, t_fault, fps=20.0, exercise_id="auto")
+    assert r_fault["exercise"]["id"] == "cable_row", r_fault["exercise"]
+    assert any(i["code"] in ("crow_torso_swing", "crow_low_shoulder_ext", "crow_short_pull") for i in r_fault["issues"])
+
+    # 3. Remo en polea de pie -> cable_row
+    p_stand, t_stand = seq_from_builder(lambda s: _pose_cable_row(s, faulty=False, seated=False))
+    r_stand = analyze_pose_sequence(p_stand, t_stand, fps=20.0, exercise_id="auto")
+    assert r_stand["exercise"]["id"] == "cable_row", r_stand["exercise"]
+
+    # 4. Remo en polea mirando al lado contrario (espejado en X) -> cable_row
+    p_flip = [p.copy() for p in p_seat]
+    for p in p_flip:
+        p[:, 0] = 1.0 - p[:, 0]
+    r_flip = analyze_pose_sequence(p_flip, t_seat, fps=20.0, exercise_id="auto")
+    assert r_flip["exercise"]["id"] == "cable_row", r_flip["exercise"]
+
+    # 5. Remo en polea oblicuo/frontal con profundidad en Z 3D -> cable_row
+    p_2d_obl, w_obl = [], []
+    for p in p_seat:
+        # En cámara frontal/oblicua: x se comprime (15%), z conserva la profundidad del tirón
+        w = p.copy()
+        w[:, 2] = p[:, 0] - p[lm.RIGHT_HIP, 0]
+        w[:, 0] = (p[:, 0] - p[lm.RIGHT_HIP, 0]) * 0.18
+        p2 = p.copy()
+        sh_cx = 0.50
+        p2[lm.LEFT_SHOULDER, 0] = sh_cx - 0.08
+        p2[lm.RIGHT_SHOULDER, 0] = sh_cx + 0.08
+        p2[lm.LEFT_HIP, 0] = sh_cx - 0.06
+        p2[lm.RIGHT_HIP, 0] = sh_cx + 0.06
+        for j in (lm.LEFT_ELBOW, lm.LEFT_WRIST):
+            p2[j, 0] = p2[lm.LEFT_SHOULDER, 0] + (p[j, 0] - p[lm.LEFT_SHOULDER, 0]) * 0.15
+        for j in (lm.RIGHT_ELBOW, lm.RIGHT_WRIST):
+            p2[j, 0] = p2[lm.RIGHT_SHOULDER, 0] + (p[j, 0] - p[lm.RIGHT_SHOULDER, 0]) * 0.15
+        p_2d_obl.append(p2)
+        w_obl.append(w)
+    r_obl = analyze_pose_sequence(p_2d_obl, t_seat, fps=20.0, exercise_id="auto", video_meta={"world_poses": w_obl})
+    assert r_obl["exercise"]["id"] == "cable_row", r_obl["exercise"]
+
+    # 6. Remo con polea baja (brazos empiezan inclinados abajo ~40° en vez de horizontal) -> cable_row
+    def low_cable_row(s):
+        p = _pose_cable_row(s, faulty=False, seated=True)
+        # Rotar húmero/antebrazo hacia abajo: 132° -> 195°
+        import math
+        sh = p[lm.RIGHT_SHOULDER]
+        ang_u = math.radians(132.0 + 63.0 * s)
+        ang_f = math.radians(118.0 - 20.0 * s)
+        for s_i, e_i, w_i in ((lm.RIGHT_SHOULDER, lm.RIGHT_ELBOW, lm.RIGHT_WRIST), (lm.LEFT_SHOULDER, lm.LEFT_ELBOW, lm.LEFT_WRIST)):
+            sp = p[s_i]
+            p[e_i, 0] = sp[0] + math.sin(ang_u) * 0.145
+            p[e_i, 1] = sp[1] - math.cos(ang_u) * 0.145
+            p[w_i, 0] = p[e_i, 0] + math.sin(ang_f) * 0.138
+            p[w_i, 1] = p[e_i, 1] - math.cos(ang_f) * 0.138
+        return p
+    p_low, t_low = seq_from_builder(low_cable_row)
+    r_low = analyze_pose_sequence(p_low, t_low, fps=20.0, exercise_id="auto")
+    assert r_low["exercise"]["id"] == "cable_row", r_low["exercise"]
+
+    # 7. Curl de bíceps (estricto y con trampa) -> bicep_curl (no confundir con cable_row)
+    for is_faulty in (False, True):
+        curl = generate_demo_report("bicep_curl", faulty=is_faulty, reps=2, fps=20.0)
+        cp = [np.array(f["landmarks"], dtype=np.float64) for f in curl["frames"]]
+        ct = [f["t"] for f in curl["frames"]]
+        rc = analyze_pose_sequence(cp, ct, fps=20.0, exercise_id="auto")
+        assert rc["exercise"]["id"] == "bicep_curl", (is_faulty, rc["exercise"])
+
+    # 8. Remo inclinado -> row (no cable_row ni bicep_curl)
+    brow = generate_demo_report("row", faulty=False, reps=2, fps=20.0)
+    bp = [np.array(f["landmarks"], dtype=np.float64) for f in brow["frames"]]
+    bt = [f["t"] for f in brow["frames"]]
+    rb = analyze_pose_sequence(bp, bt, fps=20.0, exercise_id="auto")
+    assert rb["exercise"]["id"] == "row", rb["exercise"]
+
+

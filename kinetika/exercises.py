@@ -566,6 +566,59 @@ def _check_pullup(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResult]
     return faults
 
 
+def _check_cable_row(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResult]:
+    faults: List[FaultCheckResult] = []
+    min_elbow = rep_stats["peak_angle"]
+    start_elbow = max(frames[0]["angles"]["elbow"], frames[-1]["angles"]["elbow"])
+    min_sh = min(f["angles"]["shoulder"] for f in frames)
+    torso_vals = [f["angles"]["torso_tilt"] for f in frames]
+    torso_swing = max(torso_vals) - min(torso_vals)
+
+    if min_elbow > 98:
+        faults.append(FaultCheckResult(
+            code="crow_short_pull",
+            title_es="Tirón incompleto",
+            detail_es=f"El codo solo cerró hasta {min_elbow:.0f}° (objetivo ≤ 82°).",
+            cue_es="Lleva el agarre hacia el abdomen/costillas juntando las escápulas al final.",
+            severity="warning",
+            penalty=16,
+            body_groups=["brazo"],
+        ))
+    if start_elbow < 146:
+        faults.append(FaultCheckResult(
+            code="crow_short_stretch",
+            title_es="Extensión frontal corta",
+            detail_es=f"Los codos solo se extendieron hasta {start_elbow:.0f}° al soltar.",
+            cue_es="Deja avanzar ligeramente los brazos al frente para estirar el dorsal sin redondear la lumbar.",
+            severity="warning",
+            penalty=10,
+            body_groups=["antebrazo"],
+        ))
+    if min_sh > 46:
+        faults.append(FaultCheckResult(
+            code="crow_low_shoulder_ext",
+            title_es="Codos poco retrasados",
+            detail_es=f"El hombro solo cerró hasta {min_sh:.0f}°; tira más del bíceps que de la espalda.",
+            cue_es="Inicia el movimiento llevando los codos hacia atrás, no flexionando solo las manos.",
+            severity="warning",
+            penalty=14,
+            body_groups=["brazo"],
+            compensatory_muscles={"biceps": 0.35},
+        ))
+    if torso_swing > 20:
+        faults.append(FaultCheckResult(
+            code="crow_torso_swing",
+            title_es="Balanceo excesivo de espalda",
+            detail_es=f"El torso osciló {torso_swing:.0f}° durante el tirón horizontal.",
+            cue_es="Mantén el pecho alto y la cadera firme; baja el peso si necesitas impulsarte atrás.",
+            severity="error",
+            penalty=18,
+            body_groups=["tronco"],
+            compensatory_muscles={"lower_back": 0.40},
+        ))
+    return faults
+
+
 EXERCISES: Dict[str, ExerciseSpec] = {
     "squat": ExerciseSpec(
         id="squat",
@@ -799,6 +852,36 @@ EXERCISES: Dict[str, ExerciseSpec] = {
         ideal_secondary_at_peak=48.0,
         check_rep_fn=_check_row,
     ),
+    "cable_row": ExerciseSpec(
+        id="cable_row",
+        name_es="Remo en polea / máquina",
+        category="Tirón horizontal / Máquina",
+        recommended_view="lateral o 45°",
+        primary_angle="elbow",
+        secondary_angle="shoulder",
+        primary_label_es="Flexión de codo",
+        secondary_label_es="Extensión de hombro",
+        phase_direction="decreasing",
+        start_angle_ideal=168.0,
+        peak_angle_ideal=74.0,
+        peak_tolerance_full=12.0,
+        min_rom_for_rep=34.0,
+        ideal_eccentric_s=(1.3, 2.6),
+        ideal_concentric_s=(0.7, 1.5),
+        key_joints_overlay=["elbow", "shoulder", "torso_tilt"],
+        description_es="Evalúa recorrido horizontal del tirón, retracción del codo atrás, extensión frontal y control del balanceo.",
+        muscles=[
+            MuscleTarget("lats", "Dorsal ancho", "primary", 1.0),
+            MuscleTarget("upper_back", "Romboides / Espalda media", "primary", 0.92),
+            MuscleTarget("rear_delt", "Deltoides posterior", "secondary", 0.72),
+            MuscleTarget("biceps", "Bíceps", "secondary", 0.60),
+            MuscleTarget("forearms", "Antebrazo / Agarre", "stabilizer", 0.45),
+            MuscleTarget("core", "Core (estabilidad)", "stabilizer", 0.35),
+        ],
+        ideal_secondary_at_start=78.0,
+        ideal_secondary_at_peak=16.0,
+        check_rep_fn=_check_cable_row,
+    ),
     "lateral_raise": ExerciseSpec(
         id="lateral_raise",
         name_es="Elevaciones laterales",
@@ -858,132 +941,337 @@ EXERCISES: Dict[str, ExerciseSpec] = {
 }
 
 
+def _smooth_vec(vals: List[float], win: int = 5) -> np.ndarray:
+    arr = np.asarray(vals, dtype=np.float64)
+    if len(arr) < 3 or win < 3:
+        return arr
+    k = np.ones(win, dtype=np.float64) / float(win)
+    pad = win // 2
+    padded = np.pad(arr, (pad, pad), mode="edge")
+    return np.convolve(padded, k, mode="valid")
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 4 or len(a) != len(b):
+        return 0.0
+    da = a - float(np.mean(a))
+    db = b - float(np.mean(b))
+    na = float(np.linalg.norm(da))
+    nb = float(np.linalg.norm(db))
+    if na < 1e-6 or nb < 1e-6:
+        return 0.0
+    return float(np.clip(np.dot(da, db) / (na * nb), -1.0, 1.0))
+
+
+def extract_exercise_features(frames: List[Dict]) -> Dict[str, float]:
+    """
+    Extrae un vector cinemático invariante al zoom, al lado de cámara y a la velocidad:
+      - Rangos articulares (p95 - p5) y posturas medianas (tronco, rodillas sentadas/de pie)
+      - Trayectoria relativa de codo y muñeca respecto al hombro (2D + Z 3D si existe)
+      - Ratio horizontal/vertical del trazo de la muñeca
+      - Ratio de desplazamiento codo/muñeca (clave para separar remo vs curl de bíceps)
+      - Correlación temporal codo–hombro (positiva en remos/jalones, negativa/nula en curl)
+    """
+    def series(key: str, default: float = 0.0) -> np.ndarray:
+        return _smooth_vec([float(f["angles"].get(key, default)) for f in frames])
+
+    def rng_s(arr: np.ndarray) -> float:
+        return float(np.percentile(arr, 95) - np.percentile(arr, 5))
+
+    knee_s = series("knee", 170.0)
+    hip_s = series("hip", 170.0)
+    elbow_s = series("elbow", 160.0)
+    sh_s = series("shoulder", 15.0)
+    torso_s = series("torso_tilt", 10.0)
+    ua_s = series("upper_arm_tilt", 15.0)
+    fa_s = series("forearm_tilt", 20.0)
+    wr_above_sh_s = series("wrist_above_shoulder", 0.0)
+    wr_above_hip_s = series("wrist_above_hip", 0.0)
+    mid_hip_y_s = series("mid_hip_y", 0.5)
+    mid_sh_y_s = series("mid_sh_y", 0.25)
+    torso_len = max(float(np.median([f["angles"].get("torso_len", 0.25) for f in frames])), 0.08)
+
+    # Elegir un único brazo dominante (mayor visibilidad mediana) para no cancelar signos dx
+    vl = float(np.median([f["angles"].get("vis_arm_l", 0.5) for f in frames]))
+    vr = float(np.median([f["angles"].get("vis_arm_r", 0.5) for f in frames]))
+    sd = "l" if vl >= vr else "r"
+    el_x_s = series(f"el_rel_sh_x_{sd}", 0.0)
+    el_y_s = series(f"el_rel_sh_y_{sd}", 0.0)
+    el_z_s = series(f"el_rel_sh_z_{sd}", 0.0)
+    wr_x_s = series(f"wr_rel_sh_x_{sd}", 0.0)
+    wr_y_s = series(f"wr_rel_sh_y_{sd}", 0.0)
+    wr_z_s = series(f"wr_rel_sh_z_{sd}", 0.0)
+
+    el_x_r, el_y_r, el_z_r = rng_s(el_x_s), rng_s(el_y_s), rng_s(el_z_s)
+    wr_x_r, wr_y_r, wr_z_r = rng_s(wr_x_s), rng_s(wr_y_s), rng_s(wr_z_s)
+    has_3d = 1.0 if (el_z_r > 0.04 or wr_z_r > 0.04) else 0.0
+
+    # Si hay offsets 2D/3D disponibles, usar magnitud real del plano horizontal (sqrt(dx²+dz²))
+    has_arm_rel = any("el_rel_sh_x_l" in f["angles"] for f in frames)
+    if has_arm_rel:
+        wr_horiz_r = float(np.hypot(wr_x_r, wr_z_r))
+        el_rel_sh_r = float(np.sqrt(el_x_r ** 2 + el_y_r ** 2 + el_z_r ** 2))
+        wr_rel_sh_r = float(np.sqrt(wr_x_r ** 2 + wr_y_r ** 2 + wr_z_r ** 2))
+        el_to_wr_ratio = el_rel_sh_r / max(wr_rel_sh_r, 0.08)
+        wr_hv_ratio = wr_horiz_r / max(wr_y_r, 0.06)
+        wr_rel_sh_y_r = wr_y_r
+    else:
+        el_to_wr_ratio = 0.0
+        wr_hv_ratio = 1.0
+        wr_rel_sh_y_r = rng_s(series("wrist_y", 0.5)) / torso_len
+
+    knee_r = rng_s(knee_s)
+    hip_r = rng_s(hip_s)
+    elbow_r = rng_s(elbow_s)
+    sh_r = rng_s(sh_s)
+    is_frontal = 1.0 if (sum(1 for f in frames if f.get("view_plane") == "frontal") / max(len(frames), 1)) >= 0.55 else 0.0
+
+    return {
+        "knee_r": knee_r,
+        "hip_r": hip_r,
+        "elbow_r": elbow_r,
+        "sh_r": sh_r,
+        "torso_med": float(np.median(torso_s)),
+        "torso_max": float(np.percentile(torso_s, 92)),
+        "knee_med": float(np.median(knee_s)),
+        "knee_sym_gap": float(np.percentile([abs(f["angles"]["knee_l"] - f["angles"]["knee_r"]) for f in frames], 80)),
+        "ua_med": float(np.median(ua_s)),
+        "ua_max": float(np.percentile(ua_s, 90)),
+        "fa_med": float(np.median(fa_s)),
+        "wr_above_sh_max": float(np.percentile(wr_above_sh_s, 92)),
+        "wr_above_hip_min": float(np.percentile(wr_above_hip_s, 10)) if any("wrist_above_hip" in f["angles"] for f in frames) else -0.2,
+        "wr_rel_sh_y_r": wr_rel_sh_y_r,
+        "wr_hv_ratio": min(wr_hv_ratio, 4.5),
+        "el_to_wr_ratio": min(el_to_wr_ratio, 1.5),
+        "corr_elbow_sh": _pearson(elbow_s, sh_s) if (elbow_r >= 12.0 and sh_r >= 8.0) else 0.0,
+        "hip_y_norm_r": rng_s(mid_hip_y_s) / torso_len,
+        "sh_y_norm_r": rng_s(mid_sh_y_s) / torso_len,
+        "knee_hip_ratio": min(knee_r / max(hip_r, 1.0), 3.0),
+        "use_hv": 1.0 if ((is_frontal < 0.5 or has_3d > 0.5) and has_arm_rel) else 0.0,
+        "has_arm_rel": 1.0 if has_arm_rel else 0.0,
+    }
+
+
+# Prototipos biomecánicos: {ex_id: {feature: (mu, sigma, weight)}}
+# Distancia ponderada media con z-score truncado (sin saltos bruscos de if/else)
+_EXERCISE_PROTOTYPES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
+    "cable_row": {
+        "torso_med": (12.0, 16.0, 1.2),
+        "knee_r": (8.0, 16.0, 1.4),
+        "elbow_r": (84.0, 28.0, 1.5),
+        "sh_r": (56.0, 22.0, 1.9),
+        "ua_max": (74.0, 24.0, 1.8),
+        "ua_med": (46.0, 20.0, 1.3),
+        "fa_med": (72.0, 22.0, 1.1),
+        "el_to_wr_ratio": (0.68, 0.22, 2.3),
+        "corr_elbow_sh": (0.85, 0.30, 2.7),
+        "wr_above_sh_max": (0.04, 0.36, 1.9),
+        "wr_rel_sh_y_r": (0.24, 0.24, 1.3),
+        "wr_hv_ratio": (2.20, 1.05, 1.8),
+        "hip_y_norm_r": (0.05, 0.14, 0.9),
+        "knee_med": (118.0, 46.0, 0.5),
+    },
+    "row": {
+        "torso_med": (52.0, 15.0, 2.6),
+        "knee_r": (10.0, 16.0, 1.4),
+        "elbow_r": (82.0, 28.0, 1.5),
+        "sh_r": (48.0, 22.0, 1.5),
+        "el_to_wr_ratio": (0.62, 0.24, 1.6),
+        "corr_elbow_sh": (0.78, 0.38, 1.7),
+        "hip_y_norm_r": (0.06, 0.15, 1.1),
+        "sh_y_norm_r": (0.08, 0.16, 1.3),
+        "wr_above_sh_max": (-0.28, 0.45, 1.3),
+    },
+    "bicep_curl": {
+        "torso_med": (8.0, 15.0, 1.4),
+        "knee_r": (6.0, 14.0, 1.3),
+        "elbow_r": (108.0, 28.0, 1.8),
+        "sh_r": (13.0, 13.0, 2.0),
+        "ua_max": (18.0, 16.0, 1.9),
+        "ua_med": (10.0, 12.0, 1.7),
+        "el_to_wr_ratio": (0.18, 0.16, 2.4),
+        "corr_elbow_sh": (-0.45, 0.45, 2.6),
+        "wr_above_sh_max": (0.12, 0.34, 1.6),
+        "wr_rel_sh_y_r": (1.12, 0.32, 1.7),
+        "wr_hv_ratio": (0.48, 0.38, 1.8),
+        "wr_above_hip_min": (-0.28, 0.26, 1.4),
+    },
+    "lateral_raise": {
+        "torso_med": (6.0, 14.0, 1.3),
+        "knee_r": (6.0, 14.0, 1.2),
+        "sh_r": (76.0, 22.0, 2.8),
+        "elbow_r": (10.0, 14.0, 2.6),
+        "wr_above_sh_max": (0.10, 0.32, 1.2),
+    },
+    "overhead_press": {
+        "torso_med": (8.0, 15.0, 1.3),
+        "knee_r": (8.0, 16.0, 1.2),
+        "elbow_r": (88.0, 26.0, 1.5),
+        "sh_r": (72.0, 26.0, 1.5),
+        "wr_above_sh_max": (1.02, 0.30, 2.5),
+        "hip_y_norm_r": (0.05, 0.13, 2.0),
+        "corr_elbow_sh": (0.80, 0.36, 1.3),
+        "fa_med": (14.0, 18.0, 1.3),
+    },
+    "pullup": {
+        "torso_med": (10.0, 16.0, 1.0),
+        "elbow_r": (92.0, 28.0, 1.5),
+        "sh_r": (82.0, 28.0, 1.5),
+        "wr_above_sh_max": (1.08, 0.30, 2.4),
+        "hip_y_norm_r": (0.65, 0.28, 2.3),
+        "corr_elbow_sh": (0.82, 0.36, 1.3),
+    },
+    "pushup": {
+        "torso_med": (78.0, 15.0, 2.6),
+        "elbow_r": (72.0, 26.0, 1.5),
+        "hip_y_norm_r": (0.48, 0.24, 2.0),
+        "sh_y_norm_r": (0.72, 0.28, 1.6),
+        "knee_r": (8.0, 16.0, 1.2),
+    },
+    "bench_press": {
+        "torso_med": (84.0, 14.0, 2.6),
+        "elbow_r": (78.0, 26.0, 1.5),
+        "hip_y_norm_r": (0.04, 0.12, 2.2),
+        "sh_y_norm_r": (0.06, 0.14, 1.7),
+        "knee_r": (10.0, 18.0, 1.0),
+    },
+    "squat": {
+        "torso_med": (24.0, 18.0, 1.4),
+        "knee_r": (82.0, 24.0, 2.7),
+        "hip_r": (72.0, 26.0, 1.8),
+        "knee_sym_gap": (2.5, 5.5, 2.2),
+        "hip_y_norm_r": (0.72, 0.30, 1.5),
+        "knee_hip_ratio": (1.10, 0.38, 1.2),
+    },
+    "lunge": {
+        "torso_med": (14.0, 16.0, 1.2),
+        "knee_r": (68.0, 24.0, 2.2),
+        "hip_r": (46.0, 22.0, 1.4),
+        "knee_sym_gap": (20.0, 10.5, 2.4),
+        "hip_y_norm_r": (0.62, 0.30, 1.2),
+    },
+    "deadlift": {
+        "torso_med": (36.0, 18.0, 1.5),
+        "torso_max": (62.0, 16.0, 2.1),
+        "hip_r": (82.0, 26.0, 2.6),
+        "knee_r": (34.0, 20.0, 1.8),
+        "elbow_r": (8.0, 16.0, 2.1),
+        "knee_hip_ratio": (0.42, 0.24, 1.8),
+    },
+}
+
+
+def _build_reasons_es(ex_id: str, ft: Dict[str, float]) -> List[str]:
+    if ex_id == "cable_row":
+        rs = [
+            f"Codos y hombros se cierran sincronizados (r={ft['corr_elbow_sh']:.2f}, hombro {ft['sh_r']:.0f}°)",
+            f"Codo con amplio recorrido respecto al hombro ({ft['el_to_wr_ratio']*100:.0f}% del de la muñeca)",
+        ]
+        if ft["use_hv"] > 0.5 and ft["wr_hv_ratio"] >= 1.15:
+            rs.append(f"Trayectoria horizontal dominante de muñecas ({ft['wr_hv_ratio']:.1f}× frente a vertical)")
+        posture = "sentada" if ft["knee_med"] < 142 else "erguida"
+        rs.append(f"Postura {posture} con tronco estable (~{ft['torso_med']:.0f}°)")
+        return rs
+    if ex_id == "row":
+        return [
+            f"Torso inclinado estable (~{ft['torso_med']:.0f}°) con tirón de codos ({ft['elbow_r']:.0f}°)",
+            f"Hombros activos ({ft['sh_r']:.0f}°) acompañando el tirón (r={ft['corr_elbow_sh']:.2f})",
+        ]
+    if ex_id == "bicep_curl":
+        rs = [
+            f"Flexión aislada de codo ({ft['elbow_r']:.0f}°) con húmero estable (rango hombro {ft['sh_r']:.0f}°)",
+            f"Arco vertical de muñeca con codo fijo (ratio codo/muñeca {ft['el_to_wr_ratio']*100:.0f}%)",
+        ]
+        if ft["corr_elbow_sh"] <= 0.25:
+            rs.append(f"El brazo no se retrae al cerrar el codo (r={ft['corr_elbow_sh']:.2f})")
+        return rs
+    if ex_id == "lateral_raise":
+        return [f"Abducción amplia de hombro ({ft['sh_r']:.0f}°) con codo estable ({ft['elbow_r']:.0f}°)"]
+    if ex_id == "overhead_press":
+        return [
+            f"Manos sobre la cabeza ({ft['elbow_r']:.0f}° de codo) con cadera estable",
+            f"Antebrazos próximos a la vertical (~{ft['fa_med']:.0f}°)",
+        ]
+    if ex_id == "pullup":
+        return [
+            f"Manos elevadas sobre la cabeza con flexión de codos ({ft['elbow_r']:.0f}°)",
+            f"Desplazamiento vertical del tronco/cadera ({ft['hip_y_norm_r']*100:.0f}% del largo de tronco)",
+        ]
+    if ex_id == "pushup":
+        return [
+            f"Tronco horizontal (~{ft['torso_med']:.0f}°) con flexión de codos ({ft['elbow_r']:.0f}°)",
+            "Cadera y hombros se desplazan verticalmente en bloque",
+        ]
+    if ex_id == "bench_press":
+        return [
+            f"Tronco horizontal estable (~{ft['torso_med']:.0f}°) con empuje de codos ({ft['elbow_r']:.0f}°)",
+            "Cadera fija en apoyo mientras las muñecas suben y bajan",
+        ]
+    if ex_id == "lunge":
+        return [f"Asimetría bilateral sostenida entre rodillas ({ft['knee_sym_gap']:.0f}°) típica de zancada"]
+    if ex_id == "deadlift":
+        return [
+            f"Bisagra de cadera dominante ({ft['hip_r']:.0f}° frente a {ft['knee_r']:.0f}° de rodilla)",
+            f"Inclinación pronunciada de tronco (máx. {ft['torso_max']:.0f}°)",
+        ]
+    return [
+        f"Flexión simétrica de rodilla ({ft['knee_r']:.0f}°) y cadera ({ft['hip_r']:.0f}°)",
+        f"Descenso vertical claro de la cadera ({ft['hip_y_norm_r']*100:.0f}% del tronco)",
+    ]
+
+
 def auto_detect_exercise_detailed(frames: List[Dict]) -> Tuple[str, float, List[Dict], List[str]]:
     """
-    Clasificador multi-señal que analiza todo el vídeo para detectar qué ejercicio es:
-      - Rangos articulares (rodilla, cadera, codo, hombro)
-      - Orientación del tronco (erguido, inclinado, horizontal)
-      - Desplazamiento vertical relativo de cadera, hombros y muñecas
-      - Asimetría bilateral (ejercicios unilaterales como zancada)
-      - Posición de muñecas respecto a hombros
-    Devuelve: (best_id, confidence, top_candidates, reasons_es)
+    Clasificador biomecánico probabilístico (prototipos gaussianos normalizados + softmax)
+    sobre características invariantes al zoom, velocidad y ángulo lateral/oblicuo.
     """
     if not frames:
         return "squat", 0.25, [], ["Sin suficientes fotogramas para clasificar el movimiento."]
 
-    def rng(key: str) -> float:
-        vals = [f["angles"][key] for f in frames]
-        return float(np.percentile(vals, 95) - np.percentile(vals, 5))
+    ft = extract_exercise_features(frames)
+    # Si el usuario casi no movió ninguna articulación principal
+    if max(ft["knee_r"], ft["hip_r"], ft["elbow_r"], ft["sh_r"]) < 14.0:
+        return "squat", 0.30, [], ["Patrón de movimiento ambiguo o estático; se aplicó Sentadilla por defecto."]
 
-    def med(key: str) -> float:
-        return float(np.median([f["angles"][key] for f in frames]))
+    dists: Dict[str, float] = {}
+    for ex_id, proto in _EXERCISE_PROTOTYPES.items():
+        w_sum = 0.0
+        err_sum = 0.0
+        for fkey, (mu, sigma, w) in proto.items():
+            if fkey == "wr_hv_ratio" and ft["use_hv"] < 0.5:
+                continue
+            if fkey in ("el_to_wr_ratio", "wr_above_hip_min") and ft["has_arm_rel"] < 0.5:
+                continue
+            if fkey == "knee_med" and ft["elbow_r"] < 20.0:
+                continue
+            val = ft[fkey]
+            z = min(abs(val - mu) / max(sigma, 1e-4), 3.0)
+            err_sum += w * (z * z)
+            w_sum += w
+        dists[ex_id] = err_sum / max(w_sum, 1e-4)
 
-    knee_r = rng("knee")
-    hip_r = rng("hip")
-    elbow_r = rng("elbow")
-    shoulder_r = rng("shoulder")
-    torso_med = med("torso_tilt")
-    torso_max = float(np.percentile([f["angles"]["torso_tilt"] for f in frames], 92))
-    wrist_above_med = med("wrist_above_shoulder")
-    wrist_above_max = float(np.percentile([f["angles"]["wrist_above_shoulder"] for f in frames], 92))
-    upper_arm_med = med("upper_arm_tilt")
-    hip_y_r = rng("mid_hip_y")
-    sh_y_r = rng("mid_sh_y")
-    wrist_y_r = rng("wrist_y")
-    knee_sym_gap = float(np.median([abs(f["angles"]["knee_l"] - f["angles"]["knee_r"]) for f in frames]))
-    knee_hip_ratio = knee_r / max(hip_r, 1.0)
-    elbow_sh_ratio = elbow_r / max(shoulder_r, 1.0)
+    min_d = min(dists.values())
+    temp = 2.0
+    exps = {k: float(np.exp(-(v - min_d) * temp)) for k, v in dists.items()}
+    total_e = sum(exps.values()) or 1.0
+    probs = {k: v / total_e for k, v in exps.items()}
 
-    scores: Dict[str, float] = {k: 0.0 for k in EXERCISES}
-    reasons_map: Dict[str, List[str]] = {k: [] for k in EXERCISES}
-
-    def add(ex_id: str, pts: float, reason: str) -> None:
-        scores[ex_id] += pts
-        if reason and len(reasons_map[ex_id]) < 4:
-            reasons_map[ex_id].append(reason)
-
-    # 1. Plano horizontal (Flexiones vs Press de banca)
-    if torso_med > 58:
-        if elbow_r > 28:
-            add("pushup", 2.8 + elbow_r * 0.025, f"Tronco horizontal (~{torso_med:.0f}°) con flexión de codos ({elbow_r:.0f}°)")
-            add("bench_press", 2.2 + elbow_r * 0.025, f"Tronco horizontal (~{torso_med:.0f}°) y empuje de codos ({elbow_r:.0f}°)")
-        if hip_y_r > 0.04 or sh_y_r > 0.055:
-            add("pushup", 2.0, "La cadera y los hombros se desplazan verticalmente en bloque (peso corporal)")
-        elif wrist_y_r > sh_y_r * 1.4:
-            add("bench_press", 2.1, "Las muñecas recorren mayor distancia vertical que el tronco (empuje en banco)")
-
-    # 2. Patrón dominante de rodilla (Sentadilla vs Zancada)
-    if knee_r > 32 and torso_med < 55:
-        if knee_sym_gap > 15 and hip_r > 16:
-            add("lunge", 3.6 + knee_r * 0.025, f"Asimetría bilateral sostenida entre rodillas ({knee_sym_gap:.0f}°) típica de zancada")
-            add("squat", 1.2, "")
-        else:
-            add("squat", 3.4 + knee_r * 0.03, f"Gran flexión de rodilla ({knee_r:.0f}°) con cadera simétrica")
-            if hip_y_r > 0.06:
-                add("squat", 1.2, f"Descenso vertical claro de la cadera ({hip_y_r*100:.0f}% del encuadre)")
-            if knee_hip_ratio > 0.65:
-                add("squat", 0.6, "Coordinación simultánea de rodilla y cadera")
-
-    # 3. Bisagra de cadera (Peso muerto)
-    if hip_r > 32 and torso_max > 38 and torso_med < 60:
-        if knee_r < hip_r * 0.85:
-            add("deadlift", 3.4 + hip_r * 0.028, f"Bisagra de cadera dominante ({hip_r:.0f}° frente a {knee_r:.0f}° de rodilla)")
-            if torso_max > 50:
-                add("deadlift", 1.1, f"Inclinación pronunciada del tronco ({torso_max:.0f}°)")
-            if elbow_r < 28:
-                add("deadlift", 0.9, "Brazos extendidos sosteniendo la carga")
-
-    # 4. Remo inclinado
-    if torso_med > 28 and torso_med < 68 and elbow_r > 28 and knee_r < 32:
-        add("row", 3.6 + elbow_r * 0.028, f"Torso inclinado estable (~{torso_med:.0f}°) con tirón de codos ({elbow_r:.0f}°)")
-        if wrist_y_r > 0.08:
-            add("row", 0.8, "Recorrido vertical claro de las muñecas hacia el torso")
-
-    # 5. Curl de bíceps
-    if elbow_r > 36 and torso_med < 28 and upper_arm_med < 38 and wrist_above_max < 0.88:
-        add("bicep_curl", 3.8 + elbow_r * 0.026, f"Flexión aislada de codo ({elbow_r:.0f}°) con brazo pegado al costado")
-        if elbow_sh_ratio > 1.8:
-            add("bicep_curl", 0.9, "El codo se mueve mucho más que el hombro (patrón de aislamiento)")
-
-    # 6. Elevaciones laterales
-    if shoulder_r > 32 and elbow_r < 30 and torso_med < 28:
-        add("lateral_raise", 4.2 + shoulder_r * 0.028, f"Abducción amplia de hombro ({shoulder_r:.0f}°) con codo estable ({elbow_r:.0f}°)")
-
-    # 7. Empuje vertical vs Tirón vertical (muñecas por encima de los hombros)
-    if elbow_r > 32 and (wrist_above_max > 0.55 or wrist_above_med > 0.18):
-        if wrist_above_max > 0.65:
-            add("overhead_press", 2.8 + elbow_r * 0.02, f"Empuje con muñecas por encima de los hombros y codos ({elbow_r:.0f}°)")
-            add("pullup", 2.3 + elbow_r * 0.02, f"Manos elevadas sobre la cabeza con flexión de codos ({elbow_r:.0f}°)")
-            if hip_y_r > 0.09:
-                add("pullup", 2.2, f"Desplazamiento vertical del cuerpo completo (cadera {hip_y_r*100:.0f}%)")
-            elif wrist_y_r > sh_y_r * 1.6:
-                add("overhead_press", 2.0, "Las muñecas suben/bajan mientras la cadera permanece estable")
-
-    ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
-    total = sum(max(v, 0.0) for _, v in ordered)
-    best_id, best_score = ordered[0]
-    if best_score <= 0.1 or total <= 0.1:
-        return "squat", 0.30, [], ["Patrón de movimiento ambiguo; se aplicó Sentadilla por defecto."]
-
-    candidates = []
-    for ex_id, sc in ordered[:3]:
-        if sc <= 0.05:
-            continue
-        prob = round(min(0.98, max(0.05, sc / total)), 2)
-        candidates.append({
+    ordered = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
+    best_id, best_prob = ordered[0]
+    candidates = [
+        {
             "id": ex_id,
             "name_es": EXERCISES[ex_id].name_es,
-            "confidence": prob,
-        })
-
-    # Normalizar confianza del ganador respecto al top-3 y margen frente al 2º
-    second_sc = ordered[1][1] if len(ordered) > 1 else 0.0
-    margin = (best_score - second_sc) / max(best_score, 1e-4)
-    confidence = min(0.97, max(0.38, 0.45 + 0.35 * (best_score / total) + 0.25 * margin))
-    reasons = [r for r in reasons_map[best_id] if r]
-    if not reasons:
-        reasons = [f"Mayor coincidencia cinemática con {EXERCISES[best_id].name_es}."]
-    return best_id, round(confidence, 2), candidates, reasons
+            "confidence": round(min(0.98, max(0.02, p)), 2),
+        }
+        for ex_id, p in ordered[:3]
+        if p >= 0.02
+    ]
+    confidence = round(min(0.97, max(0.32, best_prob)), 2)
+    reasons = _build_reasons_es(best_id, ft)
+    if confidence < 0.62:
+        reasons.append("Confianza moderada: si no coincide, pulsa una alternativa o elige el ejercicio arriba.")
+    return best_id, confidence, candidates, reasons
 
 
 def auto_detect_exercise(frames: List[Dict]) -> Tuple[str, float]:
