@@ -292,9 +292,12 @@ def _zero_phase_smooth(poses: List[np.ndarray], fps: float) -> None:
 def refine_pose_sequence(
     poses: List[np.ndarray],
     fps: float = 25.0,
+    aspect: float = 1.0,
 ) -> Tuple[List[np.ndarray], List[List[int]], Dict]:
     """
-    Aplica el pipeline completo de mejora cinemática a una secuencia de poses (N, 33, 4):
+    Aplica el pipeline completo de mejora cinemática a una secuencia de poses (N, 33, 4)
+    en espacio isotrópico (x escalado por width/height) para que un brazo horizontal y uno
+    vertical tengan exactamente la misma longitud real:
       1. Calibración robusta de longitudes óseas por atleta (brazo, antebrazo, muslo, pantorrilla, tronco)
       2. Rechazo de saltos/outliers imposibles
       3. Interpolación ANGULAR por segmento en oclusiones cortas (mantiene longitud fija)
@@ -307,7 +310,11 @@ def refine_pose_sequence(
     if not poses:
         return [], [], {}
 
+    asp = max(float(aspect), 1e-4)
     work = [p.copy().astype(np.float64) for p in poses]
+    if abs(asp - 1.0) >= 1e-4:
+        for p in work:
+            p[:, 0] *= asp
     reconstructed: List[set] = [set() for _ in range(len(work))]
 
     bone_lengths = calibrate_bone_lengths(work)
@@ -333,8 +340,14 @@ def refine_pose_sequence(
     # 5. Re-proyección ligera final para garantizar que el suavizado no distorsione longitudes
     _enforce_bone_lengths(work, bone_lengths, reconstructed, tolerance=0.14)
 
+    # Devolver coordenadas al espacio normalizado [0..1] de imagen
+    if abs(asp - 1.0) >= 1e-4:
+        for p in work:
+            p[:, 0] /= asp
+
     stats = {
         "calibrated_lengths": bone_lengths,
+        "aspect_used": round(asp, 4),
         "outliers_rejected": outliers,
         "limbs_mirrored": mirrored,
         "joints_angularly_interpolated": interpolated,

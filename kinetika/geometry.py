@@ -8,6 +8,7 @@ from typing import Dict, Optional, Sequence, Tuple
 import numpy as np
 
 from . import landmarks as lm
+from .camera_calibration import level_pose_2d, level_world_pose_3d
 
 
 def _vec(p: Sequence[float], use_3d: bool = False) -> np.ndarray:
@@ -33,11 +34,12 @@ def angle_between_points(
     return math.degrees(math.acos(cos_theta))
 
 
-def angle_from_vertical(p_bottom: Sequence[float], p_top: Sequence[float]) -> float:
+def angle_from_vertical(p_bottom: Sequence[float], p_top: Sequence[float], use_3d: bool = False) -> float:
     """Inclinación respecto a la vertical (eje Y hacia arriba en coordenadas de imagen donde Y crece hacia abajo)."""
     dx = float(p_top[0] - p_bottom[0])
     dy = float(p_bottom[1] - p_top[1])  # Invertimos Y porque en vídeo 0 es arriba
-    norm = math.hypot(dx, dy)
+    dz = float(p_top[2] - p_bottom[2]) if (use_3d and len(p_top) >= 3 and len(p_bottom) >= 3) else 0.0
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz)
     if norm < 1e-8:
         return 0.0
     cos_theta = max(-1.0, min(1.0, dy / norm))
@@ -79,49 +81,94 @@ def dominant_side(pose: np.ndarray) -> str:
     return "left" if left_vis >= right_vis else "right"
 
 
-def compute_view_plane(pose: np.ndarray) -> str:
-    """Estima si la cámara está de frente ('frontal') o de perfil ('lateral')."""
-    sh_dx = abs(float(pose[lm.LEFT_SHOULDER, 0] - pose[lm.RIGHT_SHOULDER, 0]))
+def compute_view_plane(
+    pose: np.ndarray,
+    aspect: float = 1.0,
+    roll_deg: float = 0.0,
+    world_pose: Optional[np.ndarray] = None,
+) -> str:
+    """Estima si la cámara está 'frontal', 'oblicua' (45°) o 'lateral' en espacio isotrópico nivelado."""
+    if world_pose is not None and world_pose.shape[0] >= 33:
+        if min(float(pose[lm.LEFT_SHOULDER, 3]), float(pose[lm.RIGHT_SHOULDER, 3])) >= 0.45:
+            sh_v = world_pose[lm.LEFT_SHOULDER, :3] - world_pose[lm.RIGHT_SHOULDER, :3]
+            az = math.degrees(math.atan2(abs(float(sh_v[2])), max(abs(float(sh_v[0])), 1e-5)))
+            if az < 28.0:
+                return "frontal"
+            if az > 62.0:
+                return "lateral"
+            return "oblicua"
+
+    lp = level_pose_2d(pose, aspect=aspect, roll_deg=roll_deg)
+    sh_dx = abs(float(lp[lm.LEFT_SHOULDER, 0] - lp[lm.RIGHT_SHOULDER, 0]))
     torso_len = max(
         distance_2d(
-            midpoint(pose[lm.LEFT_SHOULDER], pose[lm.RIGHT_SHOULDER]),
-            midpoint(pose[lm.LEFT_HIP], pose[lm.RIGHT_HIP]),
+            midpoint(lp[lm.LEFT_SHOULDER], lp[lm.RIGHT_SHOULDER]),
+            midpoint(lp[lm.LEFT_HIP], lp[lm.RIGHT_HIP]),
         ),
         1e-5,
     )
     ratio = sh_dx / torso_len
-    return "frontal" if ratio >= 0.42 else "lateral"
+    if ratio >= 0.48:
+        return "frontal"
+    if ratio <= 0.24:
+        return "lateral"
+    return "oblicua"
 
 
-def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = None) -> Dict[str, float]:
+def compute_frame_angles(
+    pose: np.ndarray,
+    world_pose: Optional[np.ndarray] = None,
+    aspect: float = 1.0,
+    roll_deg: float = 0.0,
+    pitch_deg: float = 0.0,
+) -> Dict[str, float]:
     """
-    Calcula el conjunto completo de ángulos biomecánicos para un frame (33, 4).
-    Cuando se dispone de 'world_pose' (coordenadas métricas 3D de MediaPipe), usa ángulos 3D
-    para rodilla, cadera, codo y hombro evitando distorsiones de perspectiva en vistas 45°/oblicuas.
+    Calcula el conjunto completo de ángulos biomecánicos en espacio isotrópico nivelado
+    (corrigiendo proporción ancho/alto e inclinación del suelo/cámara).
+    Cuando se dispone de 'world_pose' 3D nivelado, fusiona ángulos e inclinaciones 3D
+    para compensar el escorzo en vistas oblicuas (45°).
     """
-    ls, rs = pose[lm.LEFT_SHOULDER], pose[lm.RIGHT_SHOULDER]
-    le, re = pose[lm.LEFT_ELBOW], pose[lm.RIGHT_ELBOW]
-    lw, rw = pose[lm.LEFT_WRIST], pose[lm.RIGHT_WRIST]
-    lh, rh = pose[lm.LEFT_HIP], pose[lm.RIGHT_HIP]
-    lk, rk = pose[lm.LEFT_KNEE], pose[lm.RIGHT_KNEE]
-    la, ra = pose[lm.LEFT_ANKLE], pose[lm.RIGHT_ANKLE]
-    lf, rf = pose[lm.LEFT_FOOT_INDEX], pose[lm.RIGHT_FOOT_INDEX]
+    lp = level_pose_2d(pose, aspect=aspect, roll_deg=roll_deg)
+    wlp = level_world_pose_3d(world_pose, roll_deg=roll_deg, pitch_deg=pitch_deg) if world_pose is not None else None
+
+    ls, rs = lp[lm.LEFT_SHOULDER], lp[lm.RIGHT_SHOULDER]
+    le, re = lp[lm.LEFT_ELBOW], lp[lm.RIGHT_ELBOW]
+    lw, rw = lp[lm.LEFT_WRIST], lp[lm.RIGHT_WRIST]
+    lh, rh = lp[lm.LEFT_HIP], lp[lm.RIGHT_HIP]
+    lk, rk = lp[lm.LEFT_KNEE], lp[lm.RIGHT_KNEE]
+    la, ra = lp[lm.LEFT_ANKLE], lp[lm.RIGHT_ANKLE]
+    lf, rf = lp[lm.LEFT_FOOT_INDEX], lp[lm.RIGHT_FOOT_INDEX]
 
     mid_sh = midpoint(ls, rs)
     mid_hip = midpoint(lh, rh)
-    mid_ear = midpoint(pose[lm.LEFT_EAR], pose[lm.RIGHT_EAR])
+    mid_ear = midpoint(lp[lm.LEFT_EAR], lp[lm.RIGHT_EAR])
+    view = compute_view_plane(pose, aspect=aspect, roll_deg=roll_deg, world_pose=wlp)
+    is_oblique = view == "oblicua"
 
     def smart_angle(i_a: int, i_b: int, i_c: int) -> float:
-        a2d = angle_between_points(pose[i_a], pose[i_b], pose[i_c], use_3d=False)
-        if world_pose is None or world_pose.shape[0] < 33:
+        a2d = angle_between_points(lp[i_a], lp[i_b], lp[i_c], use_3d=False)
+        if wlp is None:
             return a2d
         min_v = min(float(pose[i_a, 3]), float(pose[i_b, 3]), float(pose[i_c, 3]))
-        if min_v < 0.52:
+        if min_v < 0.48:
             return a2d
-        a3d = angle_between_points(world_pose[i_a], world_pose[i_b], world_pose[i_c], use_3d=True)
-        # Mezcla suave ponderada por confianza (en vistas oblicuas domina el 3D)
-        w3d = 0.72 if min_v >= 0.72 else 0.45
+        a3d = angle_between_points(wlp[i_a], wlp[i_b], wlp[i_c], use_3d=True)
+        if is_oblique:
+            w3d = 0.86 if min_v >= 0.65 else 0.65
+        else:
+            w3d = 0.72 if min_v >= 0.72 else 0.45
         return a3d * w3d + a2d * (1.0 - w3d)
+
+    def smart_vertical(i_bot: int, i_top: int) -> float:
+        t2d = angle_from_vertical(lp[i_bot], lp[i_top], use_3d=False)
+        if wlp is None:
+            return t2d
+        min_v = min(float(pose[i_bot, 3]), float(pose[i_top, 3]))
+        if min_v < 0.55:
+            return t2d
+        t3d = angle_from_vertical(wlp[i_bot], wlp[i_top], use_3d=True)
+        w3d = 0.72 if is_oblique else (0.50 if view == "frontal" else 0.35)
+        return t3d * w3d + t2d * (1.0 - w3d)
 
     knee_l = smart_angle(lm.LEFT_HIP, lm.LEFT_KNEE, lm.LEFT_ANKLE)
     knee_r = smart_angle(lm.RIGHT_HIP, lm.RIGHT_KNEE, lm.RIGHT_ANKLE)
@@ -138,38 +185,41 @@ def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = No
     plank_l = angle_between_points(ls, lh, la)
     plank_r = angle_between_points(rs, rh, ra)
 
-    # Inclinación del tronco respecto a la vertical (0° = erguido, 90° = paralelo al suelo)
-    torso_tilt = angle_from_vertical(mid_hip, mid_sh)
-    # Inclinación del cuello / cabeza respecto al tronco
+    # Inclinaciones respecto a la gravedad nivelada (fusionando 3D en planos oblicuos/frontales)
+    torso_tilt_2d = angle_from_vertical(mid_hip, mid_sh)
+    if wlp is not None and min(float(pose[lm.LEFT_SHOULDER, 3]), float(pose[lm.RIGHT_SHOULDER, 3]), float(pose[lm.LEFT_HIP, 3]), float(pose[lm.RIGHT_HIP, 3])) >= 0.52:
+        w_mid_sh = 0.5 * (wlp[lm.LEFT_SHOULDER, :3] + wlp[lm.RIGHT_SHOULDER, :3])
+        w_mid_hip = 0.5 * (wlp[lm.LEFT_HIP, :3] + wlp[lm.RIGHT_HIP, :3])
+        torso_tilt_3d = angle_from_vertical(w_mid_hip, w_mid_sh, use_3d=True)
+        w3d_t = 0.72 if is_oblique else (0.55 if view == "frontal" else 0.35)
+        torso_tilt = torso_tilt_3d * w3d_t + torso_tilt_2d * (1.0 - w3d_t)
+    else:
+        torso_tilt = torso_tilt_2d
+
     neck_tilt = angle_between_points(mid_hip, mid_sh, mid_ear)
-    # Inclinación de antebrazo respecto a la vertical (0° = vertical perfecto en press banca / militar)
-    forearm_tilt_l = angle_from_vertical(le, lw)
-    forearm_tilt_r = angle_from_vertical(re, rw)
-    # Inclinación del brazo (húmero) respecto a la vertical (para curl: debe estar cerca de 0-15°)
-    upper_arm_tilt_l = angle_from_vertical(le, ls)
-    upper_arm_tilt_r = angle_from_vertical(re, rs)
-    # Ángulo del fémur respecto a la horizontal (0° = sentadilla paralela exacta)
+    forearm_tilt_l = smart_vertical(lm.LEFT_ELBOW, lm.LEFT_WRIST)
+    forearm_tilt_r = smart_vertical(lm.RIGHT_ELBOW, lm.RIGHT_WRIST)
+    upper_arm_tilt_l = smart_vertical(lm.LEFT_ELBOW, lm.LEFT_SHOULDER)
+    upper_arm_tilt_r = smart_vertical(lm.RIGHT_ELBOW, lm.RIGHT_SHOULDER)
     femur_angle_l = angle_from_horizontal(lh, lk)
     femur_angle_r = angle_from_horizontal(rh, rk)
-    # Ángulo de inclinación tibial (espinilla respecto a vertical)
-    shin_tilt_l = angle_from_vertical(la, lk)
-    shin_tilt_r = angle_from_vertical(ra, rk)
+    shin_tilt_l = smart_vertical(lm.LEFT_ANKLE, lm.LEFT_KNEE)
+    shin_tilt_r = smart_vertical(lm.RIGHT_ANKLE, lm.RIGHT_KNEE)
 
     # Estimación de valgo / alineación frontal de rodilla (ratio distancia rodillas / tobillos)
     ankle_width = max(abs(float(la[0] - ra[0])), 1e-4)
     knee_width = abs(float(lk[0] - rk[0]))
     knee_to_ankle_ratio = knee_width / ankle_width
 
-    # Diferencia horizontal vertical de caderas respecto a rodillas (profundidad de sentadilla: >0 = bajo paralelo)
+    # Profundidad relativa respecto al suelo nivelado
     hip_below_knee = float(mid_hip[1] - 0.5 * (lk[1] + rk[1]))
     torso_len = max(distance_2d(mid_sh, mid_hip), 1e-4)
     hip_depth_norm = hip_below_knee / torso_len
 
-    # Simetría de visibilidad ponderada para promedios
     vis_l = float(np.mean(pose[[lm.LEFT_SHOULDER, lm.LEFT_HIP, lm.LEFT_KNEE, lm.LEFT_ANKLE], 3]))
     vis_r = float(np.mean(pose[[lm.RIGHT_SHOULDER, lm.RIGHT_HIP, lm.RIGHT_KNEE, lm.RIGHT_ANKLE], 3]))
-    use_left_only = vis_l > vis_r + 0.25 and compute_view_plane(pose) == "lateral"
-    use_right_only = vis_r > vis_l + 0.25 and compute_view_plane(pose) == "lateral"
+    use_left_only = vis_l > vis_r + 0.25 and view == "lateral"
+    use_right_only = vis_r > vis_l + 0.25 and view == "lateral"
 
     def avg_lr(v_l: float, v_r: float) -> float:
         if use_left_only:
@@ -178,17 +228,17 @@ def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = No
             return v_r
         return 0.5 * (v_l + v_r)
 
-    vis_arm_l = float(np.mean([ls[3], le[3], lw[3]]))
-    vis_arm_r = float(np.mean([rs[3], re[3], rw[3]]))
+    vis_arm_l = float(np.mean([pose[lm.LEFT_SHOULDER, 3], pose[lm.LEFT_ELBOW, 3], pose[lm.LEFT_WRIST, 3]]))
+    vis_arm_r = float(np.mean([pose[lm.RIGHT_SHOULDER, 3], pose[lm.RIGHT_ELBOW, 3], pose[lm.RIGHT_WRIST, 3]]))
     el_z_l = el_z_r = wr_z_l = wr_z_r = 0.0
-    if world_pose is not None and world_pose.shape[0] >= 33:
-        w_mid_sh = 0.5 * (world_pose[lm.LEFT_SHOULDER, :3] + world_pose[lm.RIGHT_SHOULDER, :3])
-        w_mid_hip = 0.5 * (world_pose[lm.LEFT_HIP, :3] + world_pose[lm.RIGHT_HIP, :3])
+    if wlp is not None:
+        w_mid_sh = 0.5 * (wlp[lm.LEFT_SHOULDER, :3] + wlp[lm.RIGHT_SHOULDER, :3])
+        w_mid_hip = 0.5 * (wlp[lm.LEFT_HIP, :3] + wlp[lm.RIGHT_HIP, :3])
         w_torso = max(float(np.linalg.norm(w_mid_sh - w_mid_hip)), 1e-4)
-        el_z_l = float(world_pose[lm.LEFT_ELBOW, 2] - world_pose[lm.LEFT_SHOULDER, 2]) / w_torso
-        el_z_r = float(world_pose[lm.RIGHT_ELBOW, 2] - world_pose[lm.RIGHT_SHOULDER, 2]) / w_torso
-        wr_z_l = float(world_pose[lm.LEFT_WRIST, 2] - world_pose[lm.LEFT_SHOULDER, 2]) / w_torso
-        wr_z_r = float(world_pose[lm.RIGHT_WRIST, 2] - world_pose[lm.RIGHT_SHOULDER, 2]) / w_torso
+        el_z_l = float(wlp[lm.LEFT_ELBOW, 2] - wlp[lm.LEFT_SHOULDER, 2]) / w_torso
+        el_z_r = float(wlp[lm.RIGHT_ELBOW, 2] - wlp[lm.RIGHT_SHOULDER, 2]) / w_torso
+        wr_z_l = float(wlp[lm.LEFT_WRIST, 2] - wlp[lm.LEFT_SHOULDER, 2]) / w_torso
+        wr_z_r = float(wlp[lm.RIGHT_WRIST, 2] - wlp[lm.RIGHT_SHOULDER, 2]) / w_torso
 
     return {
         "knee_l": knee_l,
@@ -217,7 +267,7 @@ def compute_frame_angles(pose: np.ndarray, world_pose: Optional[np.ndarray] = No
         "shin_tilt": avg_lr(shin_tilt_l, shin_tilt_r),
         "knee_to_ankle_ratio": knee_to_ankle_ratio,
         "hip_depth_norm": hip_depth_norm,
-        # Coordenadas normalizadas útiles para métricas de desplazamiento
+        # Coordenadas isotrópicas niveladas
         "mid_hip_x": float(mid_hip[0]),
         "mid_hip_y": float(mid_hip[1]),
         "mid_sh_x": float(mid_sh[0]),

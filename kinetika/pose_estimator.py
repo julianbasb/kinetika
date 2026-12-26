@@ -119,9 +119,11 @@ def extract_poses_from_video(
     all_ts: List[float] = []
     all_orig_idx: List[int] = []
     seg_masks: Dict[int, np.ndarray] = {}
+    roll_sample_bgr: List[np.ndarray] = []
     frame_idx = 0
     sampled = 0
     last_ts_ms = -1
+    roll_stride = max(1, (reported_frames // max(step, 1)) // 6) if reported_frames > 0 else 12
 
     with mp_vision.PoseLandmarker.create_from_options(options) as landmarker:
         while True:
@@ -131,6 +133,10 @@ def extract_poses_from_video(
             if frame_idx % step == 0:
                 if max_frames is not None and sampled >= max_frames:
                     break
+                if len(roll_sample_bgr) < 6 and (sampled % roll_stride == 0):
+                    sw = min(280, frame_bgr.shape[1])
+                    sh = max(16, int(round(frame_bgr.shape[0] * (sw / max(frame_bgr.shape[1], 1)))))
+                    roll_sample_bgr.append(cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA))
                 rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 ts_s = frame_idx / src_fps
@@ -179,6 +185,9 @@ def extract_poses_from_video(
 
     cap.release()
 
+    from .camera_calibration import estimate_roll_from_image_bgr
+    wall_roll_deg, wall_conf = estimate_roll_from_image_bgr(roll_sample_bgr)
+
     isolated_seq, iso_stats = select_primary_subject(candidates_per_frame)
     # Emparejar pose_world_landmarks correspondiente al sujeto ganador en cada frame
     isolated_world: List[Optional[np.ndarray]] = []
@@ -213,11 +222,12 @@ def extract_poses_from_video(
         timestamps.append(ts)
         frame_indices.append(fidx)
 
-    # Refinamiento cinemático: calibración ósea + recuperación angular + espejado bilateral + Savitzky-Golay
+    # Refinamiento cinemático en espacio isotrópico (corrige proporción ancho/alto)
+    aspect = float(max(width, 1)) / float(max(height, 1))
     reconstructed_joints: List[List[int]] = [[] for _ in poses]
     ref_stats: Dict = {}
     if poses:
-        poses, reconstructed_joints, ref_stats = refine_pose_sequence(poses, fps=eff_fps)
+        poses, reconstructed_joints, ref_stats = refine_pose_sequence(poses, fps=eff_fps, aspect=aspect)
 
     video_meta = {
         "filename": path.name,
@@ -235,6 +245,8 @@ def extract_poses_from_video(
         "is_demo": False,
         "isolation": iso_stats,
         "refinement": ref_stats,
+        "wall_roll_deg": wall_roll_deg,
+        "wall_conf": wall_conf,
         "world_poses": world_poses,
         "reconstructed_joints": reconstructed_joints,
     }

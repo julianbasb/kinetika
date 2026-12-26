@@ -566,9 +566,355 @@ function zeroPhaseSmoothPoses(poses, fps) {
   }
 }
 
-export function refinePoseSequence(poses, fps = 25) {
+// ---------- Calibración de perspectiva y nivelado de suelo ----------
+function wrapDeg90(angleDeg) {
+  let a = ((angleDeg + 90) % 180 + 180) % 180 - 90;
+  if (a <= -90) a += 180;
+  return a;
+}
+
+export function toIsotropicXY(pt, aspect = 1.0) {
+  return [(pt[0] - 0.5) * aspect, pt[1] - 0.5];
+}
+
+export function levelPoint2D(pt, aspect = 1.0, rollDeg = 0.0) {
+  const [u, v] = toIsotropicXY(pt, aspect);
+  if (Math.abs(rollDeg) < 1e-4) return [u, v];
+  const rad = (rollDeg * Math.PI) / 180;
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return [u * c + v * s, -u * s + v * c];
+}
+
+export function levelPose2D(pose, aspect = 1.0, rollDeg = 0.0) {
+  const hasRoll = Math.abs(rollDeg) >= 1e-4;
+  const rad = (rollDeg * Math.PI) / 180;
+  const c = Math.cos(rad), s = Math.sin(rad);
+  return pose.map((r) => {
+    const u = (r[0] - 0.5) * aspect;
+    const v = r[1] - 0.5;
+    if (!hasRoll) return [u, v, r[2] ?? 0, r[3] ?? 1];
+    return [u * c + v * s, -u * s + v * c, r[2] ?? 0, r[3] ?? 1];
+  });
+}
+
+export function levelWorldPose3D(worldPose, rollDeg = 0.0, pitchDeg = 0.0) {
+  if (!worldPose || worldPose.length < 33) return null;
+  const hasRoll = Math.abs(rollDeg) >= 1e-4;
+  const hasPitch = Math.abs(pitchDeg) >= 1e-4;
+  const radR = (rollDeg * Math.PI) / 180;
+  const cr = Math.cos(radR), sr = Math.sin(radR);
+  const radP = (pitchDeg * Math.PI) / 180;
+  const cp = Math.cos(radP), sp = Math.sin(radP);
+  return worldPose.map((r) => {
+    let x = r[0], y = r[1], z = r[2] ?? 0;
+    if (hasRoll) {
+      const nx = x * cr + y * sr;
+      const ny = -x * sr + y * cr;
+      x = nx; y = ny;
+    }
+    if (hasPitch) {
+      const ny = y * cp - z * sp;
+      const nz = y * sp + z * cp;
+      y = ny; z = nz;
+    }
+    return [x, y, z, r[3] ?? 1];
+  });
+}
+
+export function estimateRollFromImageDataList(imgDataList, maxAngleDeg = 22.0) {
+  if (!imgDataList?.length) return { roll_deg: 0.0, conf: 0.0 };
+  const binsPerDeg = 2;
+  const nBins = Math.round(maxAngleDeg * 2 * binsPerDeg) + 1;
+  const hist = new Float64Array(nBins);
+  let nPatches = 0;
+  const patch = 16;
+  const stride = 8;
+
+  for (const img of imgDataList) {
+    if (!img || !img.data || img.width < 24 || img.height < 24) continue;
+    const w = img.width, h = img.height, d = img.data;
+    const nPix = w * h;
+    const gray = new Float32Array(nPix);
+    for (let i = 0; i < nPix; i++) {
+      const o = i * 4;
+      gray[i] = 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
+    }
+    const blur = new Float32Array(gray);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        blur[idx] = (
+          gray[idx - w - 1] + 2 * gray[idx - w] + gray[idx - w + 1] +
+          2 * gray[idx - 1] + 4 * gray[idx] + 2 * gray[idx + 1] +
+          gray[idx + w - 1] + 2 * gray[idx + w] + gray[idx + w + 1]
+        ) * 0.0625;
+      }
+    }
+    const gxArr = new Float32Array(nPix);
+    const gyArr = new Float32Array(nPix);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        gxArr[idx] = -3 * blur[idx - w - 1] + 3 * blur[idx - w + 1]
+          - 10 * blur[idx - 1] + 10 * blur[idx + 1]
+          - 3 * blur[idx + w - 1] + 3 * blur[idx + w + 1];
+        gyArr[idx] = -3 * blur[idx - w - 1] - 10 * blur[idx - w] - 3 * blur[idx - w + 1]
+          + 3 * blur[idx + w - 1] + 10 * blur[idx + w] + 3 * blur[idx + w + 1];
+      }
+    }
+    const patchStats = [];
+    const trVals = [];
+    for (let py = 2; py + patch < h - 2; py += stride) {
+      for (let px = 2; px + patch < w - 2; px += stride) {
+        let jxx = 0, jyy = 0, jxy = 0;
+        for (let y = py; y < py + patch; y++) {
+          const row = y * w;
+          for (let x = px; x < px + patch; x++) {
+            const idx = row + x;
+            const gx = gxArr[idx], gy = gyArr[idx];
+            jxx += gx * gx; jyy += gy * gy; jxy += gx * gy;
+          }
+        }
+        const tr = jxx + jyy;
+        if (tr > 1e4) {
+          trVals.push(tr);
+          patchStats.push([jxx, jyy, jxy, tr]);
+        }
+      }
+    }
+    if (trVals.length < 4) continue;
+    const trThresh = Math.max(1.8e5, percentile(trVals, 45));
+    for (const [jxx, jyy, jxy, tr] of patchStats) {
+      if (tr < trThresh) continue;
+      const coh = Math.hypot(jxx - jyy, 2 * jxy) / Math.max(tr, 1e-6);
+      if (coh < 0.72) continue;
+      const ang = (0.5 * Math.atan2(2 * jxy, jxx - jyy) * 180) / Math.PI;
+      if (Math.abs(ang) > maxAngleDeg) continue;
+      const bi = clamp(Math.round((ang + maxAngleDeg) * binsPerDeg), 0, nBins - 1);
+      hist[bi] += Math.sqrt(tr) * coh;
+      nPatches++;
+    }
+  }
+
+  let totalW = 0;
+  for (let i = 0; i < nBins; i++) totalW += hist[i];
+  if (nPatches < 6 || totalW <= 1e-6) return { roll_deg: 0.0, conf: 0.0 };
+
+  const smooth = new Float64Array(nBins);
+  let peakI = 0, peakV = -1, sumSmooth = 0;
+  for (let i = 0; i < nBins; i++) {
+    const v = 0.1 * hist[Math.max(0, i - 2)]
+      + 0.2 * hist[Math.max(0, i - 1)]
+      + 0.4 * hist[i]
+      + 0.2 * hist[Math.min(nBins - 1, i + 1)]
+      + 0.1 * hist[Math.min(nBins - 1, i + 2)];
+    smooth[i] = v;
+    sumSmooth += v;
+    if (v > peakV) { peakV = v; peakI = i; }
+  }
+  const meanV = sumSmooth / nBins;
+  const ratio = peakV / Math.max(meanV, 1e-6);
+  let localW = 0;
+  for (let i = Math.max(0, peakI - 3); i <= Math.min(nBins - 1, peakI + 3); i++) localW += hist[i];
+  const conc = localW / totalW;
+  if (ratio < 4.0 || conc < 0.28) return { roll_deg: 0.0, conf: 0.0 };
+
+  let delta = 0;
+  if (peakI > 0 && peakI < nBins - 1) {
+    const y0 = smooth[peakI - 1], y1 = smooth[peakI], y2 = smooth[peakI + 1];
+    const denom = y0 - 2 * y1 + y2;
+    if (Math.abs(denom) > 1e-6) delta = clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+  }
+  const rollDeg = (peakI + delta) / binsPerDeg - maxAngleDeg;
+  const conf = clamp(
+    0.45 * Math.min(1, conc / 0.65)
+      + 0.35 * Math.min(1, Math.max(0, ratio - 3) / 10)
+      + 0.20 * Math.min(1, nPatches / 30),
+    0.30,
+    0.96
+  );
+  return { roll_deg: Math.round(rollDeg * 100) / 100, conf: Math.round(conf * 100) / 100 };
+}
+
+function estimateRollFromFeet(poses, aspect = 1.0, maxAngleDeg = 22.0) {
+  if (poses.length < 2) return { roll_deg: 0.0, conf: 0.0, floor_v_iso: null };
+  const speeds = [0.0];
+  for (let i = 1; i < poses.length; i++) {
+    const dl = Math.hypot((poses[i][LM.LEFT_ANKLE][0] - poses[i - 1][LM.LEFT_ANKLE][0]) * aspect, poses[i][LM.LEFT_ANKLE][1] - poses[i - 1][LM.LEFT_ANKLE][1]);
+    const dr = Math.hypot((poses[i][LM.RIGHT_ANKLE][0] - poses[i - 1][LM.RIGHT_ANKLE][0]) * aspect, poses[i][LM.RIGHT_ANKLE][1] - poses[i - 1][LM.RIGHT_ANKLE][1]);
+    speeds.push(0.5 * (dl + dr));
+  }
+  const maxSpd = Math.max(0.012, percentile(speeds, 65));
+
+  const angles = [];
+  const floorYs = [];
+  for (let i = 0; i < poses.length; i++) {
+    if (speeds[i] > maxSpd) continue;
+    const p = poses[i];
+    const mShRaw = [0.5 * (p[LM.LEFT_SHOULDER][0] + p[LM.RIGHT_SHOULDER][0]), 0.5 * (p[LM.LEFT_SHOULDER][1] + p[LM.RIGHT_SHOULDER][1])];
+    const mHipRaw = [0.5 * (p[LM.LEFT_HIP][0] + p[LM.RIGHT_HIP][0]), 0.5 * (p[LM.LEFT_HIP][1] + p[LM.RIGHT_HIP][1])];
+    const midSh = toIsotropicXY(mShRaw, aspect);
+    const midHip = toIsotropicXY(mHipRaw, aspect);
+    const tLen = Math.hypot(midSh[0] - midHip[0], midSh[1] - midHip[1]);
+    if (tLen < 0.05) continue;
+    const torsoAng = (Math.acos(clamp((midHip[1] - midSh[1]) / tLen, -1, 1)) * 180) / Math.PI;
+    if (torsoAng > 68.0) continue;
+
+    if ((p[LM.LEFT_ANKLE][3] ?? 1) >= 0.55 && (p[LM.RIGHT_ANKLE][3] ?? 1) >= 0.55) {
+      const al = toIsotropicXY(p[LM.LEFT_ANKLE], aspect);
+      const ar = toIsotropicXY(p[LM.RIGHT_ANKLE], aspect);
+      const dx = ar[0] - al[0], dy = ar[1] - al[1];
+      if (Math.hypot(dx, dy) >= tLen * 0.25) {
+        const ang = wrapDeg90((Math.atan2(dy, dx) * 180) / Math.PI);
+        if (Math.abs(ang) <= maxAngleDeg) { angles.push(ang); floorYs.push(Math.max(al[1], ar[1])); }
+      }
+    }
+    for (const [hI, tI] of [[LM.LEFT_HEEL, LM.LEFT_FOOT_INDEX], [LM.RIGHT_HEEL, LM.RIGHT_FOOT_INDEX]]) {
+      if ((p[hI][3] ?? 1) >= 0.55 && (p[tI][3] ?? 1) >= 0.55) {
+        const hp = toIsotropicXY(p[hI], aspect);
+        const tp = toIsotropicXY(p[tI], aspect);
+        const dx = tp[0] - hp[0], dy = tp[1] - hp[1];
+        if (Math.hypot(dx, dy) >= tLen * 0.14) {
+          const ang = wrapDeg90((Math.atan2(dy, dx) * 180) / Math.PI);
+          if (Math.abs(ang) <= maxAngleDeg) { angles.push(ang); floorYs.push(Math.max(hp[1], tp[1])); }
+        }
+      }
+    }
+  }
+  if (angles.length < 6) return { roll_deg: 0.0, conf: 0.0, floor_v_iso: null };
+  const med = median(angles);
+  const mad = median(angles.map((a) => Math.abs(a - med)));
+  const conf = clamp((1 - mad / 9.0) * Math.min(1, angles.length / 24.0), 0.15, 0.85);
+  const floorV = floorYs.length ? percentile(floorYs, 85) : null;
+  return { roll_deg: Math.round(med * 100) / 100, conf: Math.round(conf * 100) / 100, floor_v_iso: floorV };
+}
+
+function estimateAzimuthAndPitch(poses, worldPoses, aspect = 1.0, rollDeg = 0.0) {
+  const azs = [];
+  const pitches = [];
+  let hasW = false;
+
+  for (let i = 0; i < poses.length; i++) {
+    const p = poses[i];
+    const wp = i < worldPoses.length ? worldPoses[i] : null;
+    const lp = levelPose2D(p, aspect, rollDeg);
+    const wlp = wp ? levelWorldPose3D(wp, rollDeg, 0.0) : null;
+
+    if (wlp && Math.min(p[LM.LEFT_SHOULDER][3] ?? 1, p[LM.RIGHT_SHOULDER][3] ?? 1) >= 0.45) {
+      hasW = true;
+      const sx = wlp[LM.LEFT_SHOULDER][0] - wlp[LM.RIGHT_SHOULDER][0];
+      const sz = wlp[LM.LEFT_SHOULDER][2] - wlp[LM.RIGHT_SHOULDER][2];
+      const az = (Math.atan2(Math.abs(sz), Math.max(Math.abs(sx), 1e-5)) * 180) / Math.PI;
+      azs.push(az);
+
+      // Solo estimar pitch en posturas erguidas y vistas no frontales (evita confundir inclinación frontal con pitch)
+      const kneeOk = Math.min(p[LM.LEFT_HIP][3] ?? 1, p[LM.LEFT_KNEE][3] ?? 1, p[LM.LEFT_ANKLE][3] ?? 1) >= 0.55;
+      if (kneeOk && az >= 30.0) {
+        const mSh = midpoint(lp[LM.LEFT_SHOULDER], lp[LM.RIGHT_SHOULDER]);
+        const mHip = midpoint(lp[LM.LEFT_HIP], lp[LM.RIGHT_HIP]);
+        const tLen = dist2d(mSh, mHip);
+        if (tLen > 0.05) {
+          const tAng = (Math.acos(clamp((mHip[1] - mSh[1]) / tLen, -1, 1)) * 180) / Math.PI;
+          const kAng = angleDeg(wlp[LM.LEFT_HIP], wlp[LM.LEFT_KNEE], wlp[LM.LEFT_ANKLE], true);
+          if (kAng >= 158.0 && tAng <= 16.0) {
+            const wShZ = 0.5 * (wlp[LM.LEFT_SHOULDER][2] + wlp[LM.RIGHT_SHOULDER][2]);
+            const wHipZ = 0.5 * (wlp[LM.LEFT_HIP][2] + wlp[LM.RIGHT_HIP][2]);
+            const wShY = 0.5 * (wlp[LM.LEFT_SHOULDER][1] + wlp[LM.RIGHT_SHOULDER][1]);
+            const wHipY = 0.5 * (wlp[LM.LEFT_HIP][1] + wlp[LM.RIGHT_HIP][1]);
+            const dz = wShZ - wHipZ;
+            const dyUp = wHipY - wShY;
+            if (dyUp > 0.08) {
+              const pt = (Math.atan2(dz, dyUp) * 180) / Math.PI;
+              if (Math.abs(pt) <= 22.0) pitches.push(pt);
+            }
+          }
+        }
+      }
+    } else {
+      const mSh = midpoint(lp[LM.LEFT_SHOULDER], lp[LM.RIGHT_SHOULDER]);
+      const mHip = midpoint(lp[LM.LEFT_HIP], lp[LM.RIGHT_HIP]);
+      const tLen = Math.max(dist2d(mSh, mHip), 1e-5);
+      const shW = Math.abs(lp[LM.LEFT_SHOULDER][0] - lp[LM.RIGHT_SHOULDER][0]);
+      const cosAz = clamp((shW / tLen) / 0.68, 0, 1);
+      azs.push((Math.acos(cosAz) * 180) / Math.PI);
+    }
+  }
+
+  const azMed = azs.length ? median(azs) : 45.0;
+  const viewPlane = azMed < 28.0 ? "frontal" : azMed > 62.0 ? "lateral" : "oblicua";
+  const pitchMed = hasW && pitches.length >= 5 ? clamp(median(pitches), -18.0, 18.0) : 0.0;
+  return {
+    az_deg: Math.round(azMed * 10) / 10,
+    pitch_deg: Math.round(pitchMed * 10) / 10,
+    view_plane: viewPlane,
+  };
+}
+
+export function estimateCameraContext(poses, worldPoses = [], opts = {}) {
+  const {
+    width = 1280,
+    height = 720,
+    wallRollDeg = null,
+    wallConf = 0.0,
+    manualRollDeg = null,
+    coordsIsotropic = false,
+  } = opts;
+  const aspect = coordsIsotropic ? 1.0 : Math.max(width, 1) / Math.max(height, 1);
+  const wps = Array.isArray(worldPoses) ? worldPoses : [];
+
+  const feet = estimateRollFromFeet(poses, aspect);
+  const wr = wallRollDeg === null || wallRollDeg === undefined ? 0.0 : Number(wallRollDeg);
+  const wc = wallRollDeg === null || wallRollDeg === undefined ? 0.0 : Number(wallConf || 0);
+
+  let rollDeg = 0.0, rollSource = "ninguna", rollConf = 0.0;
+  if (manualRollDeg !== null && manualRollDeg !== undefined && Number.isFinite(Number(manualRollDeg))) {
+    rollDeg = Number(manualRollDeg);
+    rollSource = "manual";
+    rollConf = 1.0;
+  } else if (wc >= 0.40 && feet.conf >= 0.35 && Math.abs(wr - feet.roll_deg) <= 8.0) {
+    const totalW = wc * 0.72 + feet.conf * 0.28;
+    rollDeg = (wr * wc * 0.72 + feet.roll_deg * feet.conf * 0.28) / Math.max(totalW, 1e-4);
+    rollSource = "auto_pared_pies";
+    rollConf = Math.min(0.98, 0.55 * wc + 0.45 * feet.conf + 0.12);
+  } else if (wc >= 0.42) {
+    rollDeg = wr;
+    rollSource = "auto_paredes";
+    rollConf = wc;
+  } else if (feet.conf >= 0.40) {
+    rollDeg = feet.roll_deg;
+    rollSource = "auto_pies";
+    rollConf = feet.conf;
+  }
+
+  rollDeg = Math.round(clamp(rollDeg, -22.0, 22.0) * 100) / 100;
+  const orient = estimateAzimuthAndPitch(poses, wps, aspect, rollDeg);
+  const floorYNorm = feet.floor_v_iso !== null ? Math.round(clamp(feet.floor_v_iso + 0.5, 0.1, 0.98) * 10000) / 10000 : null;
+
+  return {
+    aspect: Math.round(aspect * 10000) / 10000,
+    roll_deg: rollDeg,
+    roll_source: rollSource,
+    roll_confidence: Math.round(rollConf * 100) / 100,
+    wall_roll_deg: wallRollDeg !== null && wallRollDeg !== undefined ? Math.round(wr * 100) / 100 : null,
+    wall_conf: Math.round(wc * 100) / 100,
+    feet_roll_deg: feet.roll_deg,
+    feet_conf: feet.conf,
+    pitch_deg: orient.pitch_deg,
+    azimuth_deg: orient.az_deg,
+    view_plane: orient.view_plane,
+    floor_y_norm: floorYNorm,
+    manual_roll_deg: manualRollDeg !== null && manualRollDeg !== undefined && Number.isFinite(Number(manualRollDeg))
+      ? Math.round(Number(manualRollDeg) * 100) / 100
+      : null,
+  };
+}
+
+export function refinePoseSequence(poses, fps = 25, aspect = 1.0) {
   if (!poses.length) return { poses: [], reconstructed: [], stats: {} };
-  const work = poses.map((p) => p.map((r) => [r[0], r[1], r[2] ?? 0, r[3] ?? 1]));
+  const asp = Math.max(Number(aspect) || 1.0, 1e-4);
+  const work = poses.map((p) => p.map((r) => [r[0] * asp, r[1], r[2] ?? 0, r[3] ?? 1]));
   const reconstructed = work.map(() => new Set());
 
   const boneLengths = calibrateBoneLengths(work);
@@ -589,6 +935,13 @@ export function refinePoseSequence(poses, fps = 25) {
   // 5. Re-proyección ligera final
   enforceBoneLengths(work, boneLengths, reconstructed, 0.14);
 
+  // Devolver X normalizado al encuadre [0..1] para pintar exactamente sobre el vídeo
+  if (Math.abs(asp - 1.0) > 1e-4) {
+    for (const p of work) {
+      for (const r of p) r[0] /= asp;
+    }
+  }
+
   return {
     poses: work,
     reconstructed: reconstructed.map((s) => [...s].sort((a, b) => a - b)),
@@ -599,6 +952,7 @@ export function refinePoseSequence(poses, fps = 25) {
       joints_angularly_interpolated: interpolated,
       bone_projections: projected,
       reconstructed_frames: reconstructed.filter((s) => s.size > 0).length,
+      aspect_used: Math.round(asp * 10000) / 10000,
     },
   };
 }
@@ -611,49 +965,78 @@ function angleDeg(a, b, c, use3d = false) {
   if (na < 1e-8 || nc < 1e-8) return 0;
   return (Math.acos(clamp((vax * vcx + vay * vcy + vaz * vcz) / (na * nc), -1, 1)) * 180) / Math.PI;
 }
-function angleFromVertical(bot, top) {
+function angleFromVertical(bot, top, use3d = false) {
   const dx = top[0] - bot[0], dy = bot[1] - top[1];
-  const n = Math.hypot(dx, dy);
+  const dz = use3d ? (top[2] ?? 0) - (bot[2] ?? 0) : 0;
+  const n = Math.hypot(dx, dy, dz);
   return n < 1e-8 ? 0 : (Math.acos(clamp(dy / n, -1, 1)) * 180) / Math.PI;
 }
 const midpoint = (a, b) => [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
 const dist2d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 
-export function computeViewPlane(pose) {
-  const shDx = Math.abs(pose[LM.LEFT_SHOULDER][0] - pose[LM.RIGHT_SHOULDER][0]);
+export function computeViewPlane(pose, aspect = 1.0, rollDeg = 0.0, worldPose = null) {
+  if (worldPose && worldPose.length >= 33) {
+    if (Math.min(pose[LM.LEFT_SHOULDER][3] ?? 1, pose[LM.RIGHT_SHOULDER][3] ?? 1) >= 0.45) {
+      const sx = worldPose[LM.LEFT_SHOULDER][0] - worldPose[LM.RIGHT_SHOULDER][0];
+      const sz = (worldPose[LM.LEFT_SHOULDER][2] ?? 0) - (worldPose[LM.RIGHT_SHOULDER][2] ?? 0);
+      const az = (Math.atan2(Math.abs(sz), Math.max(Math.abs(sx), 1e-5)) * 180) / Math.PI;
+      if (az < 28.0) return "frontal";
+      if (az > 62.0) return "lateral";
+      return "oblicua";
+    }
+  }
+  const lp = levelPose2D(pose, aspect, rollDeg);
+  const shDx = Math.abs(lp[LM.LEFT_SHOULDER][0] - lp[LM.RIGHT_SHOULDER][0]);
   const torso = Math.max(
-    dist2d(midpoint(pose[LM.LEFT_SHOULDER], pose[LM.RIGHT_SHOULDER]), midpoint(pose[LM.LEFT_HIP], pose[LM.RIGHT_HIP])),
+    dist2d(midpoint(lp[LM.LEFT_SHOULDER], lp[LM.RIGHT_SHOULDER]), midpoint(lp[LM.LEFT_HIP], lp[LM.RIGHT_HIP])),
     1e-5
   );
-  return shDx / torso >= 0.42 ? "frontal" : "lateral";
+  const ratio = shDx / torso;
+  if (ratio >= 0.48) return "frontal";
+  if (ratio <= 0.24) return "lateral";
+  return "oblicua";
 }
 
-export function computeFrameAngles(pose, worldPose = null) {
-  const ls = pose[LM.LEFT_SHOULDER], rs = pose[LM.RIGHT_SHOULDER];
-  const le = pose[LM.LEFT_ELBOW], re = pose[LM.RIGHT_ELBOW];
-  const lw = pose[LM.LEFT_WRIST], rw = pose[LM.RIGHT_WRIST];
-  const lh = pose[LM.LEFT_HIP], rh = pose[LM.RIGHT_HIP];
-  const lk = pose[LM.LEFT_KNEE], rk = pose[LM.RIGHT_KNEE];
-  const la = pose[LM.LEFT_ANKLE], ra = pose[LM.RIGHT_ANKLE];
-  const lf = pose[LM.LEFT_FOOT_INDEX], rf = pose[LM.RIGHT_FOOT_INDEX];
+export function computeFrameAngles(pose, worldPose = null, aspect = 1.0, rollDeg = 0.0, pitchDeg = 0.0) {
+  const lp = levelPose2D(pose, aspect, rollDeg);
+  const wlp = worldPose && worldPose.length >= 33 ? levelWorldPose3D(worldPose, rollDeg, pitchDeg) : null;
+
+  const ls = lp[LM.LEFT_SHOULDER], rs = lp[LM.RIGHT_SHOULDER];
+  const le = lp[LM.LEFT_ELBOW], re = lp[LM.RIGHT_ELBOW];
+  const lw = lp[LM.LEFT_WRIST], rw = lp[LM.RIGHT_WRIST];
+  const lh = lp[LM.LEFT_HIP], rh = lp[LM.RIGHT_HIP];
+  const lk = lp[LM.LEFT_KNEE], rk = lp[LM.RIGHT_KNEE];
+  const la = lp[LM.LEFT_ANKLE], ra = lp[LM.RIGHT_ANKLE];
+  const lf = lp[LM.LEFT_FOOT_INDEX], rf = lp[LM.RIGHT_FOOT_INDEX];
 
   const midSh = midpoint(ls, rs);
   const midHip = midpoint(lh, rh);
   const torsoLen = Math.max(dist2d(midSh, midHip), 1e-4);
-  const view = computeViewPlane(pose);
+  const view = computeViewPlane(pose, aspect, rollDeg, wlp);
+  const isOblique = view === "oblicua";
 
-  const visL = mean([ls[3], lh[3], lk[3], la[3]].map((x) => x ?? 1));
-  const visR = mean([rs[3], rh[3], rk[3], ra[3]].map((x) => x ?? 1));
+  const visL = mean([pose[LM.LEFT_SHOULDER][3], pose[LM.LEFT_HIP][3], pose[LM.LEFT_KNEE][3], pose[LM.LEFT_ANKLE][3]].map((x) => x ?? 1));
+  const visR = mean([pose[LM.RIGHT_SHOULDER][3], pose[LM.RIGHT_HIP][3], pose[LM.RIGHT_KNEE][3], pose[LM.RIGHT_ANKLE][3]].map((x) => x ?? 1));
   const avgLR = (l, r) => (view === "lateral" && visL > visR + 0.25 ? l : view === "lateral" && visR > visL + 0.25 ? r : 0.5 * (l + r));
 
   const smartAngle = (iA, iB, iC) => {
-    const a2d = angleDeg(pose[iA], pose[iB], pose[iC], false);
-    if (!worldPose || worldPose.length < 33) return a2d;
+    const a2d = angleDeg(lp[iA], lp[iB], lp[iC], false);
+    if (!wlp) return a2d;
     const minV = Math.min(pose[iA][3] ?? 1, pose[iB][3] ?? 1, pose[iC][3] ?? 1);
-    if (minV < 0.52) return a2d;
-    const a3d = angleDeg(worldPose[iA], worldPose[iB], worldPose[iC], true);
-    const w3d = minV >= 0.72 ? 0.72 : 0.45;
+    if (minV < 0.48) return a2d;
+    const a3d = angleDeg(wlp[iA], wlp[iB], wlp[iC], true);
+    const w3d = isOblique ? (minV >= 0.65 ? 0.86 : 0.65) : (minV >= 0.72 ? 0.72 : 0.45);
     return a3d * w3d + a2d * (1 - w3d);
+  };
+
+  const smartVertical = (iBot, iTop) => {
+    const t2d = angleFromVertical(lp[iBot], lp[iTop], false);
+    if (!wlp) return t2d;
+    const minV = Math.min(pose[iBot][3] ?? 1, pose[iTop][3] ?? 1);
+    if (minV < 0.55) return t2d;
+    const t3d = angleFromVertical(wlp[iBot], wlp[iTop], true);
+    const w3d = isOblique ? 0.72 : (view === "frontal" ? 0.50 : 0.35);
+    return t3d * w3d + t2d * (1 - w3d);
   };
 
   const kneeL = smartAngle(LM.LEFT_HIP, LM.LEFT_KNEE, LM.LEFT_ANKLE);
@@ -666,21 +1049,31 @@ export function computeFrameAngles(pose, worldPose = null) {
   const shoulderR = smartAngle(LM.RIGHT_HIP, LM.RIGHT_SHOULDER, LM.RIGHT_ELBOW);
   const plankL = angleDeg(ls, lh, la), plankR = angleDeg(rs, rh, ra);
 
+  const torsoTilt2d = angleFromVertical(midHip, midSh, false);
+  let torsoTilt = torsoTilt2d;
+  if (wlp && Math.min(pose[LM.LEFT_SHOULDER][3] ?? 1, pose[LM.RIGHT_SHOULDER][3] ?? 1, pose[LM.LEFT_HIP][3] ?? 1, pose[LM.RIGHT_HIP][3] ?? 1) >= 0.52) {
+    const wSh = [0.5 * (wlp[LM.LEFT_SHOULDER][0] + wlp[LM.RIGHT_SHOULDER][0]), 0.5 * (wlp[LM.LEFT_SHOULDER][1] + wlp[LM.RIGHT_SHOULDER][1]), 0.5 * (wlp[LM.LEFT_SHOULDER][2] + wlp[LM.RIGHT_SHOULDER][2])];
+    const wHip = [0.5 * (wlp[LM.LEFT_HIP][0] + wlp[LM.RIGHT_HIP][0]), 0.5 * (wlp[LM.LEFT_HIP][1] + wlp[LM.RIGHT_HIP][1]), 0.5 * (wlp[LM.LEFT_HIP][2] + wlp[LM.RIGHT_HIP][2])];
+    const torsoTilt3d = angleFromVertical(wHip, wSh, true);
+    const w3dT = isOblique ? 0.72 : (view === "frontal" ? 0.55 : 0.35);
+    torsoTilt = torsoTilt3d * w3dT + torsoTilt2d * (1 - w3dT);
+  }
+
   const ankleW = Math.max(Math.abs(la[0] - ra[0]), 1e-4);
   const kneeW = Math.abs(lk[0] - rk[0]);
-  const visArmL = mean([ls[3], le[3], lw[3]].map((x) => x ?? 1));
-  const visArmR = mean([rs[3], re[3], rw[3]].map((x) => x ?? 1));
+  const visArmL = mean([pose[LM.LEFT_SHOULDER][3], pose[LM.LEFT_ELBOW][3], pose[LM.LEFT_WRIST][3]].map((x) => x ?? 1));
+  const visArmR = mean([pose[LM.RIGHT_SHOULDER][3], pose[LM.RIGHT_ELBOW][3], pose[LM.RIGHT_WRIST][3]].map((x) => x ?? 1));
   let elZL = 0, elZR = 0, wrZL = 0, wrZR = 0;
-  if (worldPose && worldPose.length >= 33) {
-    const wls = worldPose[LM.LEFT_SHOULDER], wrs = worldPose[LM.RIGHT_SHOULDER];
-    const wlh = worldPose[LM.LEFT_HIP], wrh = worldPose[LM.RIGHT_HIP];
+  if (wlp) {
+    const wls = wlp[LM.LEFT_SHOULDER], wrs = wlp[LM.RIGHT_SHOULDER];
+    const wlh = wlp[LM.LEFT_HIP], wrh = wlp[LM.RIGHT_HIP];
     const wMidSh = [0.5 * (wls[0] + wrs[0]), 0.5 * (wls[1] + wrs[1]), 0.5 * ((wls[2] ?? 0) + (wrs[2] ?? 0))];
     const wMidHip = [0.5 * (wlh[0] + wrh[0]), 0.5 * (wlh[1] + wrh[1]), 0.5 * ((wlh[2] ?? 0) + (wrh[2] ?? 0))];
     const wTorso = Math.max(Math.hypot(wMidSh[0] - wMidHip[0], wMidSh[1] - wMidHip[1], wMidSh[2] - wMidHip[2]), 1e-4);
-    elZL = ((worldPose[LM.LEFT_ELBOW][2] ?? 0) - (wls[2] ?? 0)) / wTorso;
-    elZR = ((worldPose[LM.RIGHT_ELBOW][2] ?? 0) - (wrs[2] ?? 0)) / wTorso;
-    wrZL = ((worldPose[LM.LEFT_WRIST][2] ?? 0) - (wls[2] ?? 0)) / wTorso;
-    wrZR = ((worldPose[LM.RIGHT_WRIST][2] ?? 0) - (wrs[2] ?? 0)) / wTorso;
+    elZL = ((wlp[LM.LEFT_ELBOW][2] ?? 0) - (wls[2] ?? 0)) / wTorso;
+    elZR = ((wlp[LM.RIGHT_ELBOW][2] ?? 0) - (wrs[2] ?? 0)) / wTorso;
+    wrZL = ((wlp[LM.LEFT_WRIST][2] ?? 0) - (wls[2] ?? 0)) / wTorso;
+    wrZR = ((wlp[LM.RIGHT_WRIST][2] ?? 0) - (wrs[2] ?? 0)) / wTorso;
   }
 
   return {
@@ -690,10 +1083,10 @@ export function computeFrameAngles(pose, worldPose = null) {
     shoulder_l: shoulderL, shoulder_r: shoulderR, shoulder: avgLR(shoulderL, shoulderR),
     ankle_l: angleDeg(lk, la, lf), ankle_r: angleDeg(rk, ra, rf),
     plank: avgLR(plankL, plankR),
-    torso_tilt: angleFromVertical(midHip, midSh),
-    forearm_tilt: avgLR(angleFromVertical(le, lw), angleFromVertical(re, rw)),
-    upper_arm_tilt: avgLR(angleFromVertical(le, ls), angleFromVertical(re, rs)),
-    shin_tilt: avgLR(angleFromVertical(la, lk), angleFromVertical(ra, rk)),
+    torso_tilt: torsoTilt,
+    forearm_tilt: avgLR(smartVertical(LM.LEFT_ELBOW, LM.LEFT_WRIST), smartVertical(LM.RIGHT_ELBOW, LM.RIGHT_WRIST)),
+    upper_arm_tilt: avgLR(smartVertical(LM.LEFT_ELBOW, LM.LEFT_SHOULDER), smartVertical(LM.RIGHT_ELBOW, LM.RIGHT_SHOULDER)),
+    shin_tilt: avgLR(smartVertical(LM.LEFT_ANKLE, LM.LEFT_KNEE), smartVertical(LM.RIGHT_ANKLE, LM.RIGHT_KNEE)),
     knee_to_ankle_ratio: kneeW / ankleW,
     hip_depth_norm: (midHip[1] - 0.5 * (lk[1] + rk[1])) / torsoLen,
     mid_hip_x: midHip[0], mid_hip_y: midHip[1],
@@ -1492,10 +1885,29 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
   if (!poses.length) throw new Error("No se detectaron poses válidas.");
   const worldPoses = videoMeta.world_poses || [];
   const reconList = videoMeta.reconstructed_joints || [];
+  const isDemo = Boolean(videoMeta.is_demo);
+  const width = Number(videoMeta.width) || 1280;
+  const height = Number(videoMeta.height) || 720;
+  const hasDims = Boolean(videoMeta.width && videoMeta.height && !isDemo);
+  const coordsIso = videoMeta.coords_isotropic !== undefined ? Boolean(videoMeta.coords_isotropic) : !hasDims;
+
+  const camCtx = estimateCameraContext(poses, worldPoses, {
+    width,
+    height,
+    wallRollDeg: videoMeta.wall_roll_deg ?? null,
+    wallConf: Number(videoMeta.wall_conf || 0),
+    manualRollDeg: videoMeta.manual_roll_deg ?? null,
+    coordsIsotropic: coordsIso,
+  });
+  const asp = camCtx.aspect;
+  const rollDeg = camCtx.roll_deg;
+  const pitchDeg = camCtx.pitch_deg;
+
   const frames = poses.map((pose, idx) => {
     const wp = idx < worldPoses.length ? worldPoses[idx] : null;
-    const angles = computeFrameAngles(pose, wp);
-    const view = computeViewPlane(pose);
+    const wlp = wp ? levelWorldPose3D(wp, rollDeg, pitchDeg) : null;
+    const angles = computeFrameAngles(pose, wp, asp, rollDeg, pitchDeg);
+    const view = computeViewPlane(pose, asp, rollDeg, wlp);
     const sym = view === "lateral" ? null : mean([angles.symmetry_knee, angles.symmetry_elbow, angles.symmetry_hip, angles.symmetry_shoulder]);
     return {
       idx, t: Math.round(timestamps[idx] * 10000) / 10000, view_plane: view,
@@ -1589,8 +2001,9 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
     if (faultGroupsByFrame.has(i)) frames[i].fault_groups = [...faultGroupsByFrame.get(i)];
   }
 
-  const fCount = frames.filter((f) => f.view_plane === "frontal").length;
-  const domView = fCount >= frames.length - fCount ? "frontal" : "lateral";
+  const viewCounts = { frontal: 0, oblicua: 0, lateral: 0 };
+  frames.forEach((f) => { viewCounts[f.view_plane] = (viewCounts[f.view_plane] || 0) + 1; });
+  const domView = camCtx.view_plane;
   const allSyms = frames.map((f) => f.symmetry).filter((x) => x !== null);
 
   const avgForm = repsOut.length ? mean(repsOut.map((r) => r.form_score)) : 62;
@@ -1663,13 +2076,14 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
       frame_count: frames.length,
       duration_s: Math.round((tsArr[tsArr.length - 1] - tsArr[0]) * 100) / 100,
       view_plane: domView,
-      width: videoMeta.width || 1280,
-      height: videoMeta.height || 720,
+      width,
+      height,
       filename: videoMeta.filename || "video.mp4",
-      is_demo: Boolean(videoMeta.is_demo),
+      is_demo: isDemo,
       detection_rate: videoMeta.detection_rate ?? 100,
       isolation: videoMeta.isolation || null,
       refinement: videoMeta.refinement || null,
+      camera: camCtx,
     },
     exercise: {
       id: spec.id, name_es: spec.name_es, category: spec.category,

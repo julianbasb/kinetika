@@ -402,4 +402,222 @@ def test_hip_thrust_ideal_faulty_and_autodetect():
     assert auto_flip["exercise"]["id"] == "hip_thrust", auto_flip["exercise"]
 
 
+def test_aspect_ratio_9_16_and_16_9():
+    import math
+    from kinetika import landmarks as lm
+    from kinetika.geometry import compute_frame_angles
+    from kinetika.kinematics_refiner import refine_pose_sequence
+
+    for w, h in ((1080, 1920), (1280, 720)):
+        aspect = w / h
+        p = np.zeros((33, 4), dtype=np.float64)
+        p[:, 3] = 0.96
+        # Definir puntos en espacio isotrópico (altura = 1.0, ancho = aspect)
+        def set_iso(idx, u, v):
+            p[idx, 0] = u / aspect + 0.5
+            p[idx, 1] = v + 0.5
+
+        # Torso inclinado exactamente 45° respecto a la vertical
+        set_iso(lm.LEFT_HIP, 0.0, 0.0)
+        set_iso(lm.RIGHT_HIP, 0.0, 0.0)
+        set_iso(lm.LEFT_SHOULDER, 0.2 * math.sin(math.radians(45)), -0.2 * math.cos(math.radians(45)))
+        set_iso(lm.RIGHT_SHOULDER, 0.2 * math.sin(math.radians(45)), -0.2 * math.cos(math.radians(45)))
+        # Rodilla doblada exactamente 90° (muslo horizontal, tibia vertical)
+        set_iso(lm.LEFT_KNEE, 0.2, 0.0)
+        set_iso(lm.RIGHT_KNEE, 0.2, 0.0)
+        set_iso(lm.LEFT_ANKLE, 0.2, 0.2)
+        set_iso(lm.RIGHT_ANKLE, 0.2, 0.2)
+        set_iso(lm.LEFT_FOOT_INDEX, 0.28, 0.2)
+        set_iso(lm.RIGHT_FOOT_INDEX, 0.28, 0.2)
+
+        ang = compute_frame_angles(p, aspect=aspect, roll_deg=0.0)
+        assert abs(ang["knee"] - 90.0) < 1.0, (w, h, ang["knee"])
+        assert abs(ang["torso_tilt"] - 45.0) < 1.0, (w, h, ang["torso_tilt"])
+
+        # Longitud calibrada de húmero horizontal == vertical en refine_pose_sequence
+        seq = []
+        for i in range(10):
+            pf = p.copy()
+            set_iso_f = lambda idx, u, v: pf.__setitem__(idx, [u / aspect + 0.5, v + 0.5, 0.0, 0.96])
+            set_iso_f(lm.LEFT_ELBOW, 0.15 if i % 2 == 0 else 0.0, 0.0 if i % 2 == 0 else 0.15)
+            set_iso_f(lm.RIGHT_ELBOW, 0.15 if i % 2 == 0 else 0.0, 0.0 if i % 2 == 0 else 0.15)
+            pf[lm.LEFT_SHOULDER, :2] = [0.5, 0.5]
+            pf[lm.RIGHT_SHOULDER, :2] = [0.5, 0.5]
+            seq.append(pf)
+        _, _, stats = refine_pose_sequence(seq, fps=20.0, aspect=aspect)
+        assert abs(stats["aspect_used"] - aspect) < 1e-3
+        assert abs(stats["calibrated_lengths"]["upper_arm"] - 0.15) < 0.015
+
+
+def test_wall_line_roll_estimator():
+    import cv2
+    from kinetika.camera_calibration import estimate_roll_from_image_bgr
+
+    for target_deg in (11.0, -8.0):
+        img = np.full((240, 320, 3), 28, dtype=np.uint8)
+        for x in (50, 110, 210, 270):
+            cv2.rectangle(img, (x, 10), (x + 12, 230), (225, 225, 225), -1)
+        M = cv2.getRotationMatrix2D((160, 120), -target_deg, 1.0)
+        # En cv2 ángulo negativo rota en sentido horario (el suelo cae a la derecha: +target_deg)
+        rot = cv2.warpAffine(img, M, (320, 240), borderValue=(28, 28, 28))
+        roll_est, conf = estimate_roll_from_image_bgr([rot])
+        assert conf >= 0.40, (target_deg, roll_est, conf)
+        assert abs(roll_est - target_deg) <= 1.5, (target_deg, roll_est, conf)
+
+    flat = np.full((180, 240, 3), 50, dtype=np.uint8)
+    roll0, conf0 = estimate_roll_from_image_bgr([flat])
+    assert roll0 == 0.0 and conf0 == 0.0
+
+
+def test_feet_roll_and_leveled_angles():
+    import json
+    import math
+    from kinetika import landmarks as lm
+    from kinetika.camera_calibration import estimate_roll_from_feet, estimate_camera_context
+    from kinetika.geometry import compute_frame_angles
+
+    # Persona de pie vista frontal, rotada +10° en espacio isotrópico 9:16
+    aspect = 1080 / 1920
+    tilt_deg = 10.0
+    rad = math.radians(tilt_deg)
+    c, s = math.cos(rad), math.sin(rad)
+
+    def make_upright_tilted(roll_r):
+        p = np.zeros((33, 4), dtype=np.float64)
+        p[:, 3] = 0.96
+        iso_pts = {
+            lm.LEFT_SHOULDER: (-0.11, -0.25),
+            lm.RIGHT_SHOULDER: (0.11, -0.25),
+            lm.LEFT_HIP: (-0.08, 0.0),
+            lm.RIGHT_HIP: (0.08, 0.0),
+            lm.LEFT_KNEE: (-0.08, 0.19),
+            lm.RIGHT_KNEE: (0.08, 0.19),
+            lm.LEFT_ANKLE: (-0.09, 0.37),
+            lm.RIGHT_ANKLE: (0.09, 0.37),
+            lm.LEFT_HEEL: (-0.11, 0.39),
+            lm.RIGHT_HEEL: (0.07, 0.39),
+            lm.LEFT_FOOT_INDEX: (-0.03, 0.39),
+            lm.RIGHT_FOOT_INDEX: (0.15, 0.39),
+            lm.LEFT_ELBOW: (-0.13, -0.09),
+            lm.RIGHT_ELBOW: (0.13, -0.09),
+            lm.LEFT_WRIST: (-0.13, 0.05),
+            lm.RIGHT_WRIST: (0.13, 0.05),
+            lm.NOSE: (0.0, -0.35),
+        }
+        cc, ss = math.cos(roll_r), math.sin(roll_r)
+        for idx, (u0, v0) in iso_pts.items():
+            # Rotar imagen +roll_deg (suelo cae hacia derecha): u = u0*c - v0*s, v = u0*s + v0*c
+            u = u0 * cc - v0 * ss
+            v = u0 * ss + v0 * cc
+            p[idx, 0] = u / aspect + 0.5
+            p[idx, 1] = v + 0.5
+        return p
+
+    seq = [make_upright_tilted(rad) for _ in range(18)]
+    ts = [i * 0.05 for i in range(18)]
+    feet_roll, conf, floor_v = estimate_roll_from_feet(seq, aspect=aspect)
+    assert conf >= 0.45, (feet_roll, conf)
+    assert abs(feet_roll - tilt_deg) <= 1.5, (feet_roll, conf)
+    assert floor_v is not None
+
+    ang_unleveled = compute_frame_angles(seq[0], aspect=aspect, roll_deg=0.0)
+    ang_leveled = compute_frame_angles(seq[0], aspect=aspect, roll_deg=feet_roll)
+    assert ang_unleveled["torso_tilt"] > 8.5
+    assert ang_leveled["torso_tilt"] < 1.5
+
+    # Manual override prevalece sobre detección automática
+    cam_ctx = estimate_camera_context(seq, width=1080, height=1920, wall_roll_deg=10.5, wall_conf=0.8, manual_roll_deg=-4.0)
+    assert cam_ctx["roll_source"] == "manual"
+    assert cam_ctx["roll_deg"] == -4.0
+
+    rep = analyze_pose_sequence(
+        seq, ts, fps=20.0, exercise_id="squat",
+        video_meta={"width": 1080, "height": 1920, "is_demo": False},
+    )
+    assert "camera" in rep["meta"]
+    assert abs(rep["meta"]["camera"]["roll_deg"] - tilt_deg) <= 1.5
+    json.dumps(rep)
+
+
+def test_oblique_view_3d_torso_tilt_and_pitch():
+    import math
+    from kinetika import landmarks as lm
+    from kinetika.camera_calibration import estimate_azimuth_and_pitch
+    from kinetika.geometry import compute_frame_angles
+
+    # Sentadilla en vista oblicua 45° con tronco inclinado 35° en el plano sagital
+    yaw = math.radians(45.0)
+    lean = math.radians(35.0)
+    pitch_true = -10.0  # Cámara elevada mirando hacia abajo 10°
+    phi = math.radians(-pitch_true)  # +10°
+
+    def make_world(torso_lean_rad, knee_straight=False):
+        wp = np.zeros((33, 4), dtype=np.float64)
+        wp[:, 3] = 0.96
+        # Persona en coords mundo (+Y abajo, +Z profundidad, hombros separados en X)
+        hip_w = np.array([0.0, 0.0, 0.0])
+        sh_w = np.array([0.0, -0.5 * math.cos(torso_lean_rad), -0.5 * math.sin(torso_lean_rad)])
+        sh_half = np.array([0.19, 0.0, 0.0])
+        hip_half = np.array([0.11, 0.0, 0.0])
+        kn_off = np.array([0.0, 0.42, 0.0]) if knee_straight else np.array([0.0, 0.22, -0.35])
+        an_off = np.array([0.0, 0.84, 0.0]) if knee_straight else np.array([0.0, 0.62, -0.18])
+        pts = {
+            lm.LEFT_SHOULDER: sh_w + sh_half,
+            lm.RIGHT_SHOULDER: sh_w - sh_half,
+            lm.LEFT_HIP: hip_w + hip_half,
+            lm.RIGHT_HIP: hip_w - hip_half,
+            lm.LEFT_KNEE: hip_w + hip_half + kn_off,
+            lm.RIGHT_KNEE: hip_w - hip_half + kn_off,
+            lm.LEFT_ANKLE: hip_w + hip_half + an_off,
+            lm.RIGHT_ANKLE: hip_w - hip_half + an_off,
+        }
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(phi), math.sin(phi)
+        p2d = np.zeros((33, 4), dtype=np.float64)
+        p2d[:, 3] = 0.96
+        for idx, v in pts.items():
+            # Rotar yaw alrededor de Y
+            x1 = v[0] * cy + v[2] * sy
+            z1 = -v[0] * sy + v[2] * cy
+            y1 = v[1]
+            # Rotar cámara elevada mirando abajo (Y_c = cos*y - sin*z, Z_c = sin*y + cos*z)
+            yc = y1 * cp - z1 * sp
+            zc = y1 * sp + z1 * cp
+            wp[idx, :3] = [x1, yc, zc]
+            p2d[idx, :3] = [x1 * 0.45 + 0.5, yc * 0.45 + 0.5, zc]
+        return p2d, wp
+
+    # Frames erguidos para estimar pitch de forma segura
+    upright_pairs = [make_world(0.0, knee_straight=True) for _ in range(10)]
+    az, pt, vp = estimate_azimuth_and_pitch(
+        [x[0] for x in upright_pairs],
+        [x[1] for x in upright_pairs],
+        aspect=1.0,
+        roll_deg=0.0,
+    )
+    assert vp == "oblicua", (az, pt, vp)
+    assert 40.0 <= az <= 50.0, az
+    assert abs(pt - pitch_true) <= 1.5, (pt, pitch_true)
+
+    # Pose oblicua inclinada 35° usando el pitch nivelado
+    p2d_s, wp_s = make_world(lean, knee_straight=False)
+    ang = compute_frame_angles(p2d_s, world_pose=wp_s, aspect=1.0, roll_deg=0.0, pitch_deg=pt)
+    assert abs(ang["torso_tilt"] - 35.0) <= 5.5, ang["torso_tilt"]
+
+    # En vista puramente frontal (yaw=0), una inclinación hacia cámara NO debe confundirse con pitch
+    yaw_save = yaw
+    yaw = 0.0
+    front_pairs = [make_world(math.radians(14.0), knee_straight=True) for _ in range(10)]
+    yaw = yaw_save
+    az_f, pt_f, vp_f = estimate_azimuth_and_pitch(
+        [x[0] for x in front_pairs],
+        [x[1] for x in front_pairs],
+        aspect=1.0,
+        roll_deg=0.0,
+    )
+    assert vp_f == "frontal", (az_f, pt_f, vp_f)
+    assert pt_f == 0.0, pt_f
+
+
+
 

@@ -1,8 +1,8 @@
 import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
-  generateDemoReport, renderMarkdownSummary,
-} from "./engine.js?v=5";
+  generateDemoReport, renderMarkdownSummary, estimateRollFromImageDataList,
+} from "./engine.js?v=6";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -90,6 +90,7 @@ function loadDemo(exerciseId, mode = "ideal") {
   state.demoMode = mode;
   state.hasVideo = false;
   state.rawPoses = null;
+  state.rawMeta = null;
   if (state.videoObjectUrl) {
     URL.revokeObjectURL(state.videoObjectUrl);
     state.videoObjectUrl = null;
@@ -98,6 +99,7 @@ function loadDemo(exerciseId, mode = "ideal") {
   videoEl.removeAttribute("src");
   $("demo-segmented").hidden = false;
   $("btn-record-webm").hidden = true;
+  $("floor-adjust-wrap").hidden = true;
   $("btn-demo-ideal").classList.toggle("active", mode === "ideal");
   $("btn-demo-fault").classList.toggle("active", mode === "fault");
   $("btn-demo-fatigue").classList.toggle("active", mode === "fatigue");
@@ -113,13 +115,18 @@ function loadDemo(exerciseId, mode = "ideal") {
   applyReport(rep, true);
 }
 
-function applyReport(report, isDemo = false) {
+function applyReport(report, isDemo = false, preserveFrame = false) {
   state.report = report;
-  state.frameIdx = 0;
-  state.accumS = 0;
+  if (preserveFrame && report.frames.length) {
+    state.frameIdx = Math.max(0, Math.min(report.frames.length - 1, state.frameIdx));
+  } else {
+    state.frameIdx = 0;
+    state.accumS = 0;
+  }
 
   const ex = report.exercise, sm = report.summary, meta = report.meta, ft = report.fatigue || {};
   const iso = meta.isolation || null;
+  const cam = meta.camera || null;
   const badge = $("source-badge");
   const ref = meta.refinement || null;
   if (isDemo || meta.is_demo) {
@@ -131,7 +138,29 @@ function applyReport(report, isDemo = false) {
     badge.textContent = `Sujeto aislado · ${meta.detection_rate ?? 100}% tracking${extraIso}${extraRef}`;
     badge.className = "status-tag status-live";
   }
-  $("source-filename").textContent = `${ex.name_es} · ${meta.filename} (${meta.duration_s}s, vista ${meta.view_plane})`;
+  const camParts = [];
+  if (cam && Math.abs(cam.roll_deg || 0) >= 0.8) {
+    const sign = cam.roll_deg > 0 ? "+" : "";
+    camParts.push(`suelo ${sign}${cam.roll_deg.toFixed(1)}°`);
+  }
+  if (cam && Math.abs(cam.pitch_deg || 0) >= 2.0) {
+    const signP = cam.pitch_deg > 0 ? "+" : "";
+    camParts.push(`pitch ${signP}${cam.pitch_deg.toFixed(1)}°`);
+  }
+  const camExtra = camParts.length ? `, ${camParts.join(", ")}` : "";
+  $("source-filename").textContent = `${ex.name_es} · ${meta.filename} (${meta.duration_s}s, vista ${meta.view_plane}${camExtra})`;
+
+  // Sincronizar control manual de nivelado de suelo solo en vídeos reales
+  const floorWrap = $("floor-adjust-wrap");
+  if (!isDemo && !meta.is_demo && state.rawPoses && cam) {
+    floorWrap.hidden = false;
+    const r = Number(cam.roll_deg || 0);
+    $("floor-roll-slider").value = String(Math.max(-20, Math.min(20, Math.round(r * 2) / 2)));
+    $("floor-roll-val").textContent = `${r > 0 ? "+" : ""}${r.toFixed(1)}°`;
+    $("btn-floor-auto").classList.toggle("active", cam.roll_source !== "manual");
+  } else {
+    floorWrap.hidden = true;
+  }
 
   const score = Math.round(sm.form_score);
   const circ = 2 * Math.PI * 37;
@@ -192,7 +221,7 @@ function applyReport(report, isDemo = false) {
   const slider = $("timeline-slider");
   slider.min = "0";
   slider.max = String(Math.max(0, report.frames.length - 1));
-  slider.value = "0";
+  slider.value = String(state.frameIdx);
 
   renderMusclePanel(report.muscles, sm.disclaimer_es);
   renderFatiguePanel(ft);
@@ -444,6 +473,53 @@ function drawSkeleton(pose, box, opts = {}) {
   ctx.restore();
 }
 
+function drawFloorReference(fd, rep, box) {
+  const cam = rep.meta?.camera;
+  if (!cam || !$("opt-floor")?.checked) return;
+  const rollDeg = Number(cam.roll_deg || 0);
+  const rad = (rollDeg * Math.PI) / 180;
+  let anchorY = cam.floor_y_norm;
+  if (anchorY === null || anchorY === undefined) {
+    const ys = [LM.LEFT_HEEL, LM.RIGHT_HEEL, LM.LEFT_ANKLE, LM.RIGHT_ANKLE]
+      .filter((i) => (fd.landmarks[i]?.[3] ?? 0) >= 0.45)
+      .map((i) => fd.landmarks[i][1]);
+    anchorY = ys.length ? Math.min(0.95, Math.max(...ys)) : 0.89;
+  }
+  const cx = box.x + box.w * 0.5;
+  const cy = box.y + box.h * anchorY;
+  const halfSpan = box.w * 0.44;
+  const dy = halfSpan * Math.tan(rad);
+  const tilted = Math.abs(rollDeg) >= 0.8 || cam.roll_source === "manual";
+  ctx.save();
+  ctx.setLineDash([7, 6]);
+  ctx.lineWidth = tilted ? 1.8 : 1.3;
+  ctx.strokeStyle = tilted ? "rgba(56,189,248,0.68)" : "rgba(235,241,248,0.34)";
+  ctx.beginPath();
+  ctx.moveTo(cx - halfSpan, cy - dy);
+  ctx.lineTo(cx + halfSpan, cy + dy);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const lbl = Math.abs(rollDeg) < 0.5
+    ? "Suelo nivelado"
+    : `Suelo ${rollDeg > 0 ? "+" : ""}${rollDeg.toFixed(1)}°${cam.roll_source === "manual" ? " (manual)" : ""}`;
+  ctx.font = '500 10.5px "JetBrains Mono", monospace';
+  const tw = ctx.measureText(lbl).width;
+  const lx = box.x + 14;
+  const ly = Math.max(box.y + 34, Math.min(box.y + box.h - 14, cy - dy * 0.88 - 14));
+  ctx.fillStyle = "rgba(12,15,20,0.78)";
+  ctx.strokeStyle = tilted ? "rgba(56,189,248,0.45)" : "rgba(235,241,248,0.22)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(lx - 4, ly - 9, tw + 10, 17, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = tilted ? "#7dd3fc" : "rgba(226,232,240,0.82)";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(lbl, lx + 1, ly);
+  ctx.restore();
+}
+
 function drawCurrentFrame() {
   const rect = $("stage-frame").getBoundingClientRect();
   const vw = rect.width, vh = rect.height;
@@ -456,13 +532,16 @@ function drawCurrentFrame() {
   if (state.hasVideo && videoEl.readyState >= 2) {
     if ($("opt-isolate").checked) drawIsolatedVideoFrame(fd.landmarks, box, vw, vh);
     else { ctx.drawImage(videoEl, box.x, box.y, box.w, box.h); ctx.fillStyle = "rgba(9,12,17,0.14)"; ctx.fillRect(box.x, box.y, box.w, box.h); }
+    drawFloorReference(fd, rep, box);
   } else {
     const grad = ctx.createLinearGradient(0, 0, 0, vh);
     grad.addColorStop(0, "#10151d"); grad.addColorStop(1, "#080a0e");
     ctx.fillStyle = grad; ctx.fillRect(0, 0, vw, vh);
     const fy = box.y + box.h * 0.89;
-    ctx.strokeStyle = "rgba(235,241,248,0.16)"; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(box.x + box.w * 0.08, fy); ctx.lineTo(box.x + box.w * 0.92, fy); ctx.stroke();
+    if ($("opt-floor")?.checked) {
+      ctx.strokeStyle = "rgba(235,241,248,0.16)"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(box.x + box.w * 0.08, fy); ctx.lineTo(box.x + box.w * 0.92, fy); ctx.stroke();
+    }
     ctx.fillStyle = "rgba(152,163,179,0.45)"; ctx.font = '500 11px "JetBrains Mono", monospace';
     ctx.fillText(`VISTA ${rep.meta.view_plane.toUpperCase()} · ${ex.name_es.toUpperCase()}`, box.x + 20, fy + 20);
   }
@@ -657,10 +736,10 @@ function yieldUI() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function reanalyzeCurrentVideo(exerciseId) {
+function reanalyzeCurrentVideo(exerciseId, preserveFrame = false) {
   if (!state.rawPoses) return;
   const rep = analyzePoseSequence(state.rawPoses, state.rawTimestamps, state.rawFps, exerciseId, state.rawMeta);
-  applyReport(rep, false);
+  applyReport(rep, false, preserveFrame);
 }
 
 async function processVideoInBrowser(file) {
@@ -707,6 +786,21 @@ async function processVideoInBrowser(file) {
     const sampleFps = dur > 25 ? 12 : 15;
     const maxDur = Math.min(dur, 45);
     const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
+    const aspect = srcW / Math.max(srcH, 1);
+
+    // Muestrear hasta 6 fotogramas reducidos (<= 240px) para estimar inclinación por bordes verticales del entorno
+    const rollCanvas = document.createElement("canvas");
+    const rScale = Math.min(1, 240 / Math.max(inferCanvas.width, inferCanvas.height, 1));
+    rollCanvas.width = Math.max(16, Math.round(inferCanvas.width * rScale));
+    rollCanvas.height = Math.max(16, Math.round(inferCanvas.height * rScale));
+    const rollCtx = rollCanvas.getContext("2d", { willReadFrequently: true });
+    const nRollSamples = Math.min(6, totalSteps);
+    const rollSampleSet = new Set();
+    for (let k = 0; k < nRollSamples; k++) {
+      rollSampleSet.add(Math.min(totalSteps - 1, Math.round((k * (totalSteps - 1)) / Math.max(1, nRollSamples - 1))));
+    }
+    const rollFrames = [];
+
     const candsPerFrame = [];
     const worldCandsPerFrame = [];
     const allTs = [];
@@ -724,6 +818,12 @@ async function processVideoInBrowser(file) {
         await waitForEventOrTimeout(probe, "loadeddata", 1500);
       }
       inferCtx.drawImage(probe, 0, 0, inferCanvas.width, inferCanvas.height);
+      if (rollSampleSet.has(i)) {
+        try {
+          rollCtx.drawImage(inferCanvas, 0, 0, rollCanvas.width, rollCanvas.height);
+          rollFrames.push(rollCtx.getImageData(0, 0, rollCanvas.width, rollCanvas.height));
+        } catch {}
+      }
 
       state.globalLastTsMs += Math.max(1, Math.round(1000 / sampleFps));
 
@@ -764,6 +864,8 @@ async function processVideoInBrowser(file) {
       if (i % 2 === 0 || i === totalSteps - 1) await yieldUI();
     }
 
+    const wallRoll = estimateRollFromImageDataList(rollFrames);
+
     const { isolated, stats } = selectPrimarySubject(candsPerFrame);
     // Emparejar worldLandmarks 3D con la persona principal elegida en cada fotograma
     const isolatedWorld = isolated.map((chosen, fi) => {
@@ -791,8 +893,8 @@ async function processVideoInBrowser(file) {
       throw new Error("No se detectó suficientemente a la persona principal. Prueba con cuerpo completo visible y buena luz.");
     }
 
-    // Refinamiento cinemático: calibración de longitudes óseas + interpolación angular + espejado bilateral + SavGol
-    const { poses, reconstructed, stats: refStats } = refinePoseSequence(posesRaw, sampleFps);
+    // Refinamiento cinemático en espacio isotrópico (corrige proporción ancho/alto)
+    const { poses, reconstructed, stats: refStats } = refinePoseSequence(posesRaw, sampleFps, aspect);
 
     if (state.videoObjectUrl) URL.revokeObjectURL(state.videoObjectUrl);
     state.videoObjectUrl = objUrl;
@@ -811,6 +913,9 @@ async function processVideoInBrowser(file) {
       detection_rate: Math.round((detRaw / totalSteps) * 1000) / 10,
       isolation: stats,
       refinement: refStats,
+      wall_roll_deg: wallRoll.roll_deg,
+      wall_conf: wallRoll.conf,
+      manual_roll_deg: null,
       world_poses: worldPoses,
       reconstructed_joints: reconstructed,
       is_demo: false,
@@ -825,7 +930,9 @@ async function processVideoInBrowser(file) {
     setPlaying(true);
     const isoMsg = stats.distractor_people_count > 0 ? ` · ${stats.distractor_people_count} persona(s) de fondo filtradas` : "";
     const recMsg = refStats.reconstructed_frames > 0 ? ` · ${refStats.reconstructed_frames} fr. reconstruidos` : "";
-    showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}${recMsg}`, 5200);
+    const camRoll = rep.meta.camera?.roll_deg || 0;
+    const rollMsg = Math.abs(camRoll) >= 1.0 ? ` · suelo nivelado ${camRoll > 0 ? "+" : ""}${camRoll.toFixed(1)}°` : "";
+    showToast(`¡Listo! ${rep.exercise.name_es} (${Math.round(rep.summary.form_score)}/100)${isoMsg}${recMsg}${rollMsg}`, 5200);
   } catch (err) {
     console.error("Error procesando vídeo:", err);
     if (err.message !== "Análisis cancelado.") showToast(`Error: ${err.message}`, 7000);
@@ -931,7 +1038,17 @@ document.querySelectorAll(".speed-btn").forEach((b) => {
     videoEl.playbackRate = state.speed;
   };
 });
-["opt-isolate", "opt-skeleton", "opt-trails", "opt-angles", "opt-ghost", "opt-color-fault"].forEach((id) => { $(id).onchange = drawCurrentFrame; });
+["opt-isolate", "opt-skeleton", "opt-trails", "opt-angles", "opt-ghost", "opt-color-fault", "opt-floor"].forEach((id) => { $(id).onchange = drawCurrentFrame; });
+$("floor-roll-slider").oninput = (e) => {
+  if (!state.rawMeta) return;
+  state.rawMeta.manual_roll_deg = Number(e.target.value);
+  reanalyzeCurrentVideo($("exercise-select").value, true);
+};
+$("btn-floor-auto").onclick = () => {
+  if (!state.rawMeta) return;
+  state.rawMeta.manual_roll_deg = null;
+  reanalyzeCurrentVideo($("exercise-select").value, true);
+};
 document.querySelectorAll(".tab-btn").forEach((b) => {
   b.onclick = () => {
     document.querySelectorAll(".tab-btn").forEach((x) => x.classList.remove("active"));

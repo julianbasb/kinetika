@@ -218,11 +218,34 @@ def analyze_pose_sequence(
     world_poses = meta_in.get("world_poses") or [None] * len(landmarks_seq)
     recon_list = meta_in.get("reconstructed_joints") or [[] for _ in landmarks_seq]
 
+    # Respetar coords isotrópicas para demos sintéticas; para vídeos reales usar width / height
+    is_demo = bool(meta_in.get("is_demo", False))
+    has_dims = ("width" in meta_in and "height" in meta_in and not is_demo)
+    width = int(meta_in.get("width", 1280))
+    height = int(meta_in.get("height", 720))
+    coords_iso = bool(meta_in.get("coords_isotropic", not has_dims))
+
+    from .camera_calibration import estimate_camera_context, level_world_pose_3d
+    cam_ctx = estimate_camera_context(
+        landmarks_seq,
+        world_poses=world_poses,
+        width=width,
+        height=height,
+        wall_roll_deg=meta_in.get("wall_roll_deg"),
+        wall_conf=float(meta_in.get("wall_conf", 0.0)),
+        manual_roll_deg=meta_in.get("manual_roll_deg"),
+        coords_isotropic=coords_iso,
+    )
+    asp = float(cam_ctx["aspect"])
+    roll_deg = float(cam_ctx["roll_deg"])
+    pitch_deg = float(cam_ctx["pitch_deg"])
+
     frames: List[Dict] = []
     for idx, (pose, ts) in enumerate(zip(landmarks_seq, timestamps)):
         wp = world_poses[idx] if idx < len(world_poses) else None
-        angles = compute_frame_angles(pose, world_pose=wp)
-        view = compute_view_plane(pose)
+        wlp = level_world_pose_3d(wp, roll_deg=roll_deg, pitch_deg=pitch_deg) if wp is not None else None
+        angles = compute_frame_angles(pose, world_pose=wp, aspect=asp, roll_deg=roll_deg, pitch_deg=pitch_deg)
+        view = compute_view_plane(pose, aspect=asp, roll_deg=roll_deg, world_pose=wlp)
         sym = compute_bilateral_symmetry(angles, view)
         frames.append({
             "idx": idx,
@@ -346,10 +369,11 @@ def analyze_pose_sequence(
         f["fault_groups"] = sorted(fault_frame_groups.get(i, set()))
 
     # Métricas globales
-    view_counts = {"frontal": 0, "lateral": 0}
+    view_counts = {"frontal": 0, "oblicua": 0, "lateral": 0}
     for f in frames:
-        view_counts[f["view_plane"]] += 1
-    dominant_view = "frontal" if view_counts["frontal"] >= view_counts["lateral"] else "lateral"
+        vp = f.get("view_plane", "lateral")
+        view_counts[vp] = view_counts.get(vp, 0) + 1
+    dominant_view = max(view_counts, key=view_counts.get)
 
     all_syms = [f["symmetry"] for f in frames if f["symmetry"] is not None]
     avg_symmetry = round(float(np.mean(all_syms)), 1) if all_syms else None
@@ -456,14 +480,15 @@ def analyze_pose_sequence(
             "fps": round(float(fps), 2),
             "frame_count": len(frames),
             "duration_s": round(float(ts_arr[-1] - ts_arr[0]) if len(ts_arr) > 1 else 0.0, 2),
-            "view_plane": dominant_view,
+            "view_plane": cam_ctx["view_plane"],
             "source": meta_in.get("source", "video"),
-            "width": meta_in.get("width", 1280),
-            "height": meta_in.get("height", 720),
+            "width": width,
+            "height": height,
             "filename": meta_in.get("filename", "video.mp4"),
-            "is_demo": bool(meta_in.get("is_demo", False)),
+            "is_demo": is_demo,
             "isolation": meta_in.get("isolation"),
             "refinement": meta_in.get("refinement"),
+            "camera": cam_ctx,
             "detection_rate": meta_in.get("detection_rate"),
         },
         "exercise": {
