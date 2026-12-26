@@ -2,7 +2,7 @@ import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary,
-} from "./engine.js?v=4";
+} from "./engine.js?v=5";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -85,7 +85,7 @@ function resizeCanvases() {
 }
 
 function loadDemo(exerciseId, mode = "ideal") {
-  const ex = ["squat", "deadlift", "bicep_curl", "pushup"].includes(exerciseId) ? exerciseId : "squat";
+  const ex = ["squat", "deadlift", "bicep_curl", "pushup", "hip_thrust"].includes(exerciseId) ? exerciseId : "squat";
   state.currentExercise = ex;
   state.demoMode = mode;
   state.hasVideo = false;
@@ -433,7 +433,7 @@ function drawSkeleton(pose, box, opts = {}) {
       ctx.beginPath(); ctx.roundRect(tx - tw / 2 - 5, ty - 9, tw + 10, 18, 4); ctx.fill(); ctx.stroke();
       ctx.fillStyle = "#edf1f6"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(txt, tx, ty + 0.5);
     };
-    if (["squat", "lunge", "deadlift"].includes(exId)) {
+    if (["squat", "lunge", "deadlift", "hip_thrust"].includes(exId)) {
       arc(hip, knee, ankle, angles.knee, "Rod", faultGroups.has("pantorrilla") ? COLORS.err : COLORS.good);
       arc(sh, hip, knee, angles.hip, "Cad", faultGroups.has("tronco") ? COLORS.err : COLORS.left);
     } else {

@@ -373,3 +373,33 @@ def test_cable_row_vs_bicep_curl_variants():
     assert rb["exercise"]["id"] == "row", rb["exercise"]
 
 
+def test_hip_thrust_ideal_faulty_and_autodetect():
+    import json
+
+    ideal = generate_demo_report("hip_thrust", faulty=False, reps=3, fps=25.0)
+    faulty = generate_demo_report("hip_thrust", faulty=True, reps=3, fps=25.0)
+    assert ideal["exercise"]["id"] == "hip_thrust"
+    assert ideal["summary"]["total_reps"] == 3
+    assert ideal["summary"]["form_score"] >= 85.0
+    assert ideal["summary"]["form_score"] > faulty["summary"]["form_score"] + 15
+    assert any(m["muscle_id"] == "glutes" and m["role"] == "primary" for m in ideal["muscles"])
+    assert any(i["code"] in ("ht_incomplete_lockout", "ht_shin_tilt") for i in faulty["issues"])
+    md = render_markdown_report(ideal)
+    assert "Hip thrust" in md
+    json.dumps(ideal)
+
+    # Auto-detección ideal, con errores y espejado hacia el otro lado
+    for seq_rep in (ideal, faulty):
+        poses = [np.array(f["landmarks"], dtype=np.float64) for f in seq_rep["frames"]]
+        ts = [f["t"] for f in seq_rep["frames"]]
+        auto = analyze_pose_sequence(poses, ts, fps=25.0, exercise_id="auto")
+        assert auto["exercise"]["id"] == "hip_thrust", auto["exercise"]
+
+    flipped = [np.array(f["landmarks"], dtype=np.float64) for f in ideal["frames"]]
+    for p in flipped:
+        p[:, 0] = 1.0 - p[:, 0]
+    auto_flip = analyze_pose_sequence(flipped, [f["t"] for f in ideal["frames"]], fps=25.0, exercise_id="auto")
+    assert auto_flip["exercise"]["id"] == "hip_thrust", auto_flip["exercise"]
+
+
+

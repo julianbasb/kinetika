@@ -557,7 +557,7 @@
         ctx.fillText(txt, tx, ty + 0.5);
       };
 
-      if (["squat", "lunge", "deadlift"].includes(exId)) {
+      if (["squat", "lunge", "deadlift", "hip_thrust"].includes(exId)) {
         drawArc(hip, knee, ankle, angles.knee, "Rod", faultGroups.has("pantorrilla") ? COLORS.err : COLORS.good);
         drawArc(sh, hip, knee, angles.hip, "Cad", faultGroups.has("tronco") ? COLORS.err : COLORS.left);
       } else {

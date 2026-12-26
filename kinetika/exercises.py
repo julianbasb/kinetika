@@ -619,6 +619,70 @@ def _check_cable_row(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResu
     return faults
 
 
+def _check_hip_thrust(rep_stats: Dict, frames: List[Dict]) -> List[FaultCheckResult]:
+    faults: List[FaultCheckResult] = []
+    peak_hip = rep_stats["peak_angle"]
+    bottom_hip = min(frames[0]["angles"]["hip"], frames[-1]["angles"]["hip"])
+    peak_f = frames[rep_stats["peak_local_idx"]]
+    shin_at_peak = float(peak_f["angles"].get("shin_tilt", 0.0))
+    max_torso = max(f["angles"]["torso_tilt"] for f in frames)
+
+    if peak_hip < 162:
+        faults.append(FaultCheckResult(
+            code="ht_incomplete_lockout",
+            title_es="Bloqueo de cadera incompleto",
+            detail_es=f"La cadera solo abrió hasta {peak_hip:.0f}° arriba (objetivo ≥ 170°).",
+            cue_es="Empuja con los talones y contrae glúteos al máximo arriba hasta alinear hombros, cadera y rodillas.",
+            severity="error",
+            penalty=22,
+            body_groups=["tronco", "muslo"],
+            compensatory_muscles={"glutes": -0.22},
+        ))
+    if bottom_hip > 125:
+        faults.append(FaultCheckResult(
+            code="ht_shallow_rom",
+            title_es="Descenso corto",
+            detail_es=f"La cadera solo cerró hasta {bottom_hip:.0f}° abajo (ideal ~90°–110°).",
+            cue_es="Controla la bajada un poco más para aumentar el estiramiento del glúteo antes de volver a subir.",
+            severity="warning",
+            penalty=12,
+            body_groups=["muslo"],
+        ))
+    if shin_at_peak > 26:
+        faults.append(FaultCheckResult(
+            code="ht_shin_tilt",
+            title_es="Espinillas inclinadas en el bloqueo",
+            detail_es=f"Inclinación tibial de {shin_at_peak:.0f}° arriba (ideal vertical ≤ 18°).",
+            cue_es="Ajusta la distancia de los pies para que queden debajo de las rodillas (90°) en la parte alta.",
+            severity="warning",
+            penalty=10,
+            body_groups=["pantorrilla"],
+            compensatory_muscles={"hamstrings": 0.25},
+        ))
+    if max_torso > 102:
+        faults.append(FaultCheckResult(
+            code="ht_hyperextend",
+            title_es="Posible hiperextensión lumbar",
+            detail_es=f"La cadera subió por encima de la línea de los hombros (tronco {max_torso:.0f}°).",
+            cue_es="Haz retroversión pélvica arriba y evita arquear la zona lumbar.",
+            severity="warning",
+            penalty=12,
+            body_groups=["tronco"],
+            compensatory_muscles={"lower_back": 0.35},
+        ))
+    if rep_stats["eccentric_s"] < 0.70:
+        faults.append(FaultCheckResult(
+            code="ht_fast_drop",
+            title_es="Descenso demasiado rápido",
+            detail_es=f"Bajada de {rep_stats['eccentric_s']}s; controla el descenso para evitar rebote.",
+            cue_es="Baja la cadera de forma controlada durante 1,2–2,5 segundos.",
+            severity="warning",
+            penalty=8,
+            body_groups=[],
+        ))
+    return faults
+
+
 EXERCISES: Dict[str, ExerciseSpec] = {
     "squat": ExerciseSpec(
         id="squat",
@@ -938,6 +1002,35 @@ EXERCISES: Dict[str, ExerciseSpec] = {
         ideal_secondary_at_peak=58.0,
         check_rep_fn=_check_pullup,
     ),
+    "hip_thrust": ExerciseSpec(
+        id="hip_thrust",
+        name_es="Hip thrust",
+        category="Glúteo / Empuje de cadera",
+        recommended_view="lateral",
+        primary_angle="hip",
+        secondary_angle="torso_tilt",
+        primary_label_es="Extensión de cadera",
+        secondary_label_es="Inclinación del tronco",
+        phase_direction="increasing",
+        start_angle_ideal=94.0,
+        peak_angle_ideal=178.0,
+        peak_tolerance_full=10.0,
+        min_rom_for_rep=32.0,
+        ideal_eccentric_s=(1.2, 2.5),
+        ideal_concentric_s=(0.7, 1.5),
+        key_joints_overlay=["hip", "knee", "torso_tilt"],
+        description_es="Evalúa extensión/bloqueo de cadera arriba, descenso controlado, verticalidad de espinillas y control lumbar (válido también para puente de glúteo).",
+        muscles=[
+            MuscleTarget("glutes", "Glúteo mayor", "primary", 1.0),
+            MuscleTarget("hamstrings", "Isquiotibiales", "secondary", 0.68),
+            MuscleTarget("quads", "Cuádriceps", "secondary", 0.42),
+            MuscleTarget("core", "Core / Abdomen", "stabilizer", 0.50),
+            MuscleTarget("lower_back", "Erectores espinales", "stabilizer", 0.40),
+        ],
+        ideal_secondary_at_start=46.0,
+        ideal_secondary_at_peak=90.0,
+        check_rep_fn=_check_hip_thrust,
+    ),
 }
 
 
@@ -1152,11 +1245,23 @@ _EXERCISE_PROTOTYPES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
     },
     "deadlift": {
         "torso_med": (36.0, 18.0, 1.5),
-        "torso_max": (62.0, 16.0, 2.1),
-        "hip_r": (82.0, 26.0, 2.6),
+        "torso_max": (62.0, 16.0, 2.0),
+        "hip_r": (82.0, 26.0, 2.5),
         "knee_r": (34.0, 20.0, 1.8),
+        "knee_med": (158.0, 26.0, 1.6),
+        "sh_y_norm_r": (0.72, 0.30, 1.7),
         "elbow_r": (8.0, 16.0, 2.1),
         "knee_hip_ratio": (0.42, 0.24, 1.8),
+    },
+    "hip_thrust": {
+        "torso_med": (64.0, 18.0, 1.6),
+        "torso_max": (85.0, 15.0, 1.6),
+        "hip_r": (76.0, 28.0, 2.5),
+        "knee_r": (14.0, 18.0, 1.9),
+        "knee_med": (94.0, 24.0, 1.9),
+        "elbow_r": (10.0, 16.0, 2.0),
+        "hip_y_norm_r": (0.62, 0.28, 1.8),
+        "sh_y_norm_r": (0.08, 0.16, 2.2),
     },
 }
 
@@ -1172,6 +1277,11 @@ def _build_reasons_es(ex_id: str, ft: Dict[str, float]) -> List[str]:
         posture = "sentada" if ft["knee_med"] < 142 else "erguida"
         rs.append(f"Postura {posture} con tronco estable (~{ft['torso_med']:.0f}°)")
         return rs
+    if ex_id == "hip_thrust":
+        return [
+            f"Gran extensión de cadera ({ft['hip_r']:.0f}°) con rodillas flexionadas (~{ft['knee_med']:.0f}°)",
+            f"Hombros estables en apoyo mientras la cadera sube/baja ({ft['hip_y_norm_r']*100:.0f}% del tronco)",
+        ]
     if ex_id == "row":
         return [
             f"Torso inclinado estable (~{ft['torso_med']:.0f}°) con tirón de codos ({ft['elbow_r']:.0f}°)",

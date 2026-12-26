@@ -168,7 +168,7 @@ def estimate_proximity_to_failure(
         # Velocidad lineal normalizada por largo de tronco (invariante al zoom de cámara)
         torso_l = max(float(np.median([f["angles"]["torso_len"] for f in seg_frames])), 0.08)
         if len(seg_frames) >= 2:
-            if spec.id in ("squat", "deadlift", "lunge", "pullup"):
+            if spec.id in ("squat", "deadlift", "lunge", "pullup", "hip_thrust"):
                 lin_disp = abs(float(seg_frames[-1]["angles"]["mid_hip_y"]) - float(seg_frames[0]["angles"]["mid_hip_y"])) / torso_l
             elif spec.id == "cable_row":
                 dx = float(seg_frames[-1]["angles"]["wrist_x"]) - float(seg_frames[0]["angles"]["wrist_x"])

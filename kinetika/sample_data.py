@@ -424,6 +424,64 @@ def _pose_row(s: float, faulty: bool = False) -> np.ndarray:
     return p
 
 
+def _pose_hip_thrust(s: float, faulty: bool = False) -> np.ndarray:
+    """Hip thrust en banco (espalda alta apoyada a la izquierda, pies fijos a la derecha)."""
+    p = _make_empty_pose()
+    sh_r = np.array([0.32, 0.62, -0.02, 0.98])
+    sh_l = np.array([0.32, 0.61, 0.02, 0.90])
+    torso_len, thigh_len, shin_len = 0.25, 0.22, 0.22
+
+    # s=0 abajo (~136°, tronco inclinado 44°); s=1 arriba (~90° horizontal ideal, ~106° bloqueo corto si faulty)
+    sh_to_hip_deg = 136.0 - ((30.0 if faulty else 46.0) * s)
+    hip_r = _place_bone(sh_r, torso_len, sh_to_hip_deg)
+    hip_l = _place_bone(sh_l, torso_len, sh_to_hip_deg)
+
+    # En fallo: pies demasiado adelantados (espinilla inclinada y menos extensión)
+    ankle_r = np.array([0.89 if faulty else 0.79, 0.84, -0.02, 0.98])
+    ankle_l = np.array([0.88 if faulty else 0.78, 0.83, 0.02, 0.90])
+
+    def _ik_knee(hip: np.ndarray, ankle: np.ndarray) -> np.ndarray:
+        dx = float(ankle[0] - hip[0])
+        dy = float(ankle[1] - hip[1])
+        d = max(1e-4, min(thigh_len + shin_len - 1e-4, math.hypot(dx, dy)))
+        a = (thigh_len * thigh_len - shin_len * shin_len + d * d) / (2.0 * d)
+        h = math.sqrt(max(0.0, thigh_len * thigh_len - a * a))
+        mx = float(hip[0]) + (a / d) * dx
+        my = float(hip[1]) + (a / d) * dy
+        # Normal apuntando hacia arriba (Y negativa)
+        nx, ny = dy / d, -dx / d
+        if ny > 0:
+            nx, ny = -nx, -ny
+        return np.array([mx + h * nx, my + h * ny, float(hip[2]), float(hip[3])])
+
+    knee_r = _ik_knee(hip_r, ankle_r)
+    knee_l = _ik_knee(hip_l, ankle_l)
+
+    # Manos sujetando la barra sobre la cadera
+    wr_r = np.array([hip_r[0] + 0.015, hip_r[1] - 0.025, -0.02, 0.98])
+    wr_l = np.array([hip_l[0] + 0.015, hip_l[1] - 0.025, 0.02, 0.90])
+    el_r = np.array([0.5 * (sh_r[0] + wr_r[0]), 0.5 * (sh_r[1] + wr_r[1]) + 0.055, -0.02, 0.98])
+    el_l = np.array([0.5 * (sh_l[0] + wr_l[0]), 0.5 * (sh_l[1] + wr_l[1]) + 0.055, 0.02, 0.90])
+
+    nose = sh_r + np.array([-0.055, -0.075, 0.0, 0.0])
+    p[lm.LEFT_SHOULDER], p[lm.RIGHT_SHOULDER] = sh_l, sh_r
+    p[lm.LEFT_ELBOW], p[lm.RIGHT_ELBOW] = el_l, el_r
+    p[lm.LEFT_WRIST], p[lm.RIGHT_WRIST] = wr_l, wr_r
+    p[lm.LEFT_INDEX] = wr_l + np.array([0.025, -0.01, 0.0, 0.0])
+    p[lm.RIGHT_INDEX] = wr_r + np.array([0.025, -0.01, 0.0, 0.0])
+    p[lm.LEFT_HIP], p[lm.RIGHT_HIP] = hip_l, hip_r
+    p[lm.LEFT_KNEE], p[lm.RIGHT_KNEE] = knee_l, knee_r
+    p[lm.LEFT_ANKLE], p[lm.RIGHT_ANKLE] = ankle_l, ankle_r
+    p[lm.LEFT_HEEL] = ankle_l + np.array([-0.025, 0.02, 0.0, 0.0])
+    p[lm.RIGHT_HEEL] = ankle_r + np.array([-0.025, 0.02, 0.0, 0.0])
+    p[lm.LEFT_FOOT_INDEX] = ankle_l + np.array([0.068, 0.022, 0.0, 0.0])
+    p[lm.RIGHT_FOOT_INDEX] = ankle_r + np.array([0.068, 0.022, 0.0, 0.0])
+    p[lm.NOSE] = nose
+    p[lm.LEFT_EAR] = nose + np.array([-0.02, 0.01, 0.02, 0.0])
+    p[lm.RIGHT_EAR] = nose + np.array([-0.015, 0.01, -0.02, 0.0])
+    return p
+
+
 POSE_BUILDERS = {
     "squat": _pose_squat,
     "deadlift": _pose_deadlift,
@@ -434,6 +492,7 @@ POSE_BUILDERS = {
     "lateral_raise": _pose_lateral_raise,
     "row": _pose_row,
     "cable_row": _pose_cable_row,
+    "hip_thrust": _pose_hip_thrust,
 }
 
 

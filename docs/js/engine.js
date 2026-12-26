@@ -693,6 +693,7 @@ export function computeFrameAngles(pose, worldPose = null) {
     torso_tilt: angleFromVertical(midHip, midSh),
     forearm_tilt: avgLR(angleFromVertical(le, lw), angleFromVertical(re, rw)),
     upper_arm_tilt: avgLR(angleFromVertical(le, ls), angleFromVertical(re, rs)),
+    shin_tilt: avgLR(angleFromVertical(la, lk), angleFromVertical(ra, rk)),
     knee_to_ankle_ratio: kneeW / ankleW,
     hip_depth_norm: (midHip[1] - 0.5 * (lk[1] + rk[1])) / torsoLen,
     mid_hip_x: midHip[0], mid_hip_y: midHip[1],
@@ -1026,6 +1027,34 @@ export const EXERCISES = {
       return f;
     },
   },
+  hip_thrust: {
+    id: "hip_thrust", name_es: "Hip thrust", category: "Glúteo / Empuje de cadera",
+    primary_angle: "hip", secondary_angle: "torso_tilt",
+    primary_label_es: "Extensión de cadera", secondary_label_es: "Inclinación de tronco",
+    phase_direction: "increasing", start_angle_ideal: 94, peak_angle_ideal: 178,
+    ideal_sec_start: 46, ideal_sec_peak: 90, min_rom: 32,
+    description_es: "Evalúa extensión/bloqueo de cadera arriba, descenso controlado, verticalidad de espinillas y control lumbar (válido también para puente de glúteo).",
+    muscles: [
+      { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 1.0 },
+      { muscle_id: "hamstrings", name_es: "Isquiotibiales", role: "secondary", w: 0.68 },
+      { muscle_id: "quads", name_es: "Cuádriceps", role: "secondary", w: 0.42 },
+      { muscle_id: "core", name_es: "Core / Abdomen", role: "stabilizer", w: 0.5 },
+      { muscle_id: "lower_back", name_es: "Erectores espinales", role: "stabilizer", w: 0.4 },
+    ],
+    check(r, frames) {
+      const f = [];
+      const botH = Math.min(frames[0].angles.hip, frames[frames.length - 1].angles.hip);
+      const peakF = frames[r.peak_local_idx];
+      const shinP = peakF.angles.shin_tilt ?? 0;
+      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
+      if (r.peak_angle < 162) f.push({ code: "ht_incomplete_lockout", title_es: "Bloqueo de cadera incompleto", detail_es: `La cadera solo abrió hasta ${Math.round(r.peak_angle)}° arriba (objetivo ≥ 170°).`, cue_es: "Empuja con los talones y contrae glúteos al máximo arriba hasta alinear hombros, cadera y rodillas.", severity: "error", penalty: 22, body_groups: ["tronco", "muslo"], comp: { glutes: -0.22 } });
+      if (botH > 125) f.push({ code: "ht_shallow_rom", title_es: "Descenso corto", detail_es: `La cadera solo cerró hasta ${Math.round(botH)}° abajo (ideal ~90°–110°).`, cue_es: "Controla la bajada un poco más para estirar el glúteo antes de volver a subir.", severity: "warning", penalty: 12, body_groups: ["muslo"] });
+      if (shinP > 26) f.push({ code: "ht_shin_tilt", title_es: "Espinillas inclinadas en el bloqueo", detail_es: `Inclinación tibial de ${Math.round(shinP)}° arriba (ideal ≤ 18°).`, cue_es: "Ajusta la distancia de los pies para que queden debajo de las rodillas (90°) arriba.", severity: "warning", penalty: 10, body_groups: ["pantorrilla"], comp: { hamstrings: 0.25 } });
+      if (maxT > 102) f.push({ code: "ht_hyperextend", title_es: "Posible hiperextensión lumbar", detail_es: `La cadera subió por encima de la línea de hombros (tronco ${Math.round(maxT)}°).`, cue_es: "Haz retroversión pélvica arriba y evita arquear la lumbar.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { lower_back: 0.35 } });
+      if (r.eccentric_s < 0.70) f.push({ code: "ht_fast_drop", title_es: "Descenso demasiado rápido", detail_es: `Bajada de ${r.eccentric_s}s; controla para evitar rebote.`, cue_es: "Baja la cadera de forma controlada durante 1,2–2,5 s.", severity: "warning", penalty: 8, body_groups: [] });
+      return f;
+    },
+  },
 };
 
 // ---------- Clasificador biomecánico probabilístico (prototipos gaussianos + softmax) ----------
@@ -1168,8 +1197,14 @@ const EXERCISE_PROTOTYPES = {
     knee_sym_gap: [20.0, 10.5, 2.4], hip_y_norm_r: [0.62, 0.30, 1.2],
   },
   deadlift: {
-    torso_med: [36, 18, 1.5], torso_max: [62, 16, 2.1], hip_r: [82, 26, 2.6],
-    knee_r: [34, 20, 1.8], elbow_r: [8, 16, 2.1], knee_hip_ratio: [0.42, 0.24, 1.8],
+    torso_med: [36, 18, 1.5], torso_max: [62, 16, 2.0], hip_r: [82, 26, 2.5],
+    knee_r: [34, 20, 1.8], knee_med: [158, 26, 1.6], sh_y_norm_r: [0.72, 0.30, 1.7],
+    elbow_r: [8, 16, 2.1], knee_hip_ratio: [0.42, 0.24, 1.8],
+  },
+  hip_thrust: {
+    torso_med: [64, 18, 1.6], torso_max: [85, 15, 1.6], hip_r: [76, 28, 2.5],
+    knee_r: [14, 18, 1.9], knee_med: [94, 24, 1.9], elbow_r: [10, 16, 2.0],
+    hip_y_norm_r: [0.62, 0.28, 1.8], sh_y_norm_r: [0.08, 0.16, 2.2],
   },
 };
 
@@ -1183,6 +1218,7 @@ function buildReasonsEs(exId, ft) {
     rs.push(`Postura ${ft.knee_med < 142 ? "sentada" : "erguida"} con tronco estable (~${Math.round(ft.torso_med)}°)`);
     return rs;
   }
+  if (exId === "hip_thrust") return [`Gran extensión de cadera (${Math.round(ft.hip_r)}°) con rodillas flexionadas (~${Math.round(ft.knee_med)}°)`, `Hombros estables en apoyo mientras la cadera sube/baja (${Math.round(ft.hip_y_norm_r * 100)}% del tronco)`];
   if (exId === "row") return [`Torso inclinado estable (~${Math.round(ft.torso_med)}°) con tirón de codos (${Math.round(ft.elbow_r)}°)`, `Hombros activos (${Math.round(ft.sh_r)}°) acompañando el tirón (r=${ft.corr_elbow_sh.toFixed(2)})`];
   if (exId === "bicep_curl") {
     const rs = [
@@ -1353,7 +1389,7 @@ function estimateFatigue(reps, frames, spec) {
     const torsoL = Math.max(median(seg.map((f) => f.angles.torso_len)), 0.08);
     let linDisp = 0;
     if (seg.length >= 2) {
-      if (["squat", "deadlift", "lunge", "pullup"].includes(spec.id)) {
+      if (["squat", "deadlift", "lunge", "pullup", "hip_thrust"].includes(spec.id)) {
         linDisp = Math.abs(seg[seg.length - 1].angles.mid_hip_y - seg[0].angles.mid_hip_y) / torsoL;
       } else if (spec.id === "cable_row") {
         const dx = seg[seg.length - 1].angles.wrist_x - seg[0].angles.wrist_x;
@@ -1718,6 +1754,32 @@ function buildDemoPose(ex, s, faulty) {
     p[LM.RIGHT_ELBOW] = [0.72 - eb * s, 0.5 * (p[LM.RIGHT_SHOULDER][1] + p[LM.RIGHT_WRIST][1]), 0, 0.98];
     p[LM.LEFT_ELBOW] = [p[LM.RIGHT_ELBOW][0], p[LM.RIGHT_ELBOW][1] - 0.01, 0, 0.9];
     p[LM.NOSE] = [p[LM.RIGHT_SHOULDER][0] + 0.085, p[LM.RIGHT_SHOULDER][1] - 0.02, 0, 0.98];
+  } else if (ex === "hip_thrust") {
+    const sr = [0.32, 0.62, 0, 0.98], sl = [0.32, 0.61, 0, 0.90];
+    const tLen = 0.25, thLen = 0.22, shLen = 0.22;
+    const deg = 136 - (faulty ? 30 : 46) * s;
+    const hr = placeBone(sr, tLen, deg), hl = placeBone(sl, tLen, deg);
+    const ar = [faulty ? 0.89 : 0.79, 0.84, 0, 0.98], al = [faulty ? 0.88 : 0.78, 0.83, 0, 0.90];
+    const ikKnee = (hip, ankle) => {
+      const dx = ankle[0] - hip[0], dy = ankle[1] - hip[1];
+      const d = Math.max(1e-4, Math.min(thLen + shLen - 1e-4, Math.hypot(dx, dy)));
+      const a = (thLen * thLen - shLen * shLen + d * d) / (2 * d);
+      const h = Math.sqrt(Math.max(0, thLen * thLen - a * a));
+      let nx = dy / d, ny = -dx / d;
+      if (ny > 0) { nx = -nx; ny = -ny; }
+      return [hip[0] + (a / d) * dx + h * nx, hip[1] + (a / d) * dy + h * ny, 0, hip[3]];
+    };
+    const kr = ikKnee(hr, ar), kl = ikKnee(hl, al);
+    const wr = [hr[0] + 0.015, hr[1] - 0.025, 0, 0.98], wl = [hl[0] + 0.015, hl[1] - 0.025, 0, 0.90];
+    const er = [0.5 * (sr[0] + wr[0]), 0.5 * (sr[1] + wr[1]) + 0.055, 0, 0.98];
+    const el = [0.5 * (sl[0] + wl[0]), 0.5 * (sl[1] + wl[1]) + 0.055, 0, 0.90];
+    p[LM.LEFT_SHOULDER] = sl; p[LM.RIGHT_SHOULDER] = sr; p[LM.LEFT_ELBOW] = el; p[LM.RIGHT_ELBOW] = er;
+    p[LM.LEFT_WRIST] = wl; p[LM.RIGHT_WRIST] = wr; p[LM.LEFT_INDEX] = [wl[0] + 0.025, wl[1] - 0.01, 0, 0.9]; p[LM.RIGHT_INDEX] = [wr[0] + 0.025, wr[1] - 0.01, 0, 0.95];
+    p[LM.LEFT_HIP] = hl; p[LM.RIGHT_HIP] = hr; p[LM.LEFT_KNEE] = kl; p[LM.RIGHT_KNEE] = kr;
+    p[LM.LEFT_ANKLE] = al; p[LM.RIGHT_ANKLE] = ar;
+    p[LM.LEFT_HEEL] = [al[0] - 0.025, al[1] + 0.02, 0, 0.9]; p[LM.RIGHT_HEEL] = [ar[0] - 0.025, ar[1] + 0.02, 0, 0.96];
+    p[LM.LEFT_FOOT_INDEX] = [al[0] + 0.068, al[1] + 0.022, 0, 0.9]; p[LM.RIGHT_FOOT_INDEX] = [ar[0] + 0.068, ar[1] + 0.022, 0, 0.96];
+    p[LM.NOSE] = [sr[0] - 0.055, sr[1] - 0.075, 0, 0.98];
   } else {
     // Sentadilla por defecto
     const b = s * (faulty ? 0.54 : 1);
@@ -1740,7 +1802,7 @@ function buildDemoPose(ex, s, faulty) {
 }
 
 export function generateDemoReport(exerciseId = "squat", mode = "ideal", fps = 25) {
-  const ex = ["squat", "deadlift", "bicep_curl", "pushup"].includes(exerciseId) ? exerciseId : "squat";
+  const ex = ["squat", "deadlift", "bicep_curl", "pushup", "hip_thrust"].includes(exerciseId) ? exerciseId : "squat";
   const isFat = mode === "fatigue", isErr = mode === "fault";
   const reps = isFat ? 4 : 3;
   const poses = [], ts = [];
