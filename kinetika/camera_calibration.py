@@ -218,7 +218,7 @@ def estimate_roll_from_feet(
         if torso_len < 0.05:
             continue
         torso_ang = math.degrees(math.acos(max(-1.0, min(1.0, (mid_hip[1] - mid_sh[1]) / torso_len))))
-        if torso_ang > 68.0:
+        if torso_ang > 50.0:
             continue
 
         # Vectores horizontales de apoyo
@@ -347,11 +347,26 @@ def estimate_camera_context(
     wr = 0.0 if wall_roll_deg is None else float(wall_roll_deg)
     wc = float(wall_conf) if wall_roll_deg is not None else 0.0
 
+    # En ejercicios predominantemente horizontales (hip thrust en máquina, press de banca, flexiones),
+    # ignorar bordes de máquinas/fondos salvo que la confianza sea muy alta.
+    torso_tilts: List[float] = []
+    for p in poses:
+        m_sh = to_isotropic_xy(0.5 * (p[lm.LEFT_SHOULDER, :2] + p[lm.RIGHT_SHOULDER, :2]), aspect)
+        m_hip = to_isotropic_xy(0.5 * (p[lm.LEFT_HIP, :2] + p[lm.RIGHT_HIP, :2]), aspect)
+        tl = math.hypot(m_sh[0] - m_hip[0], m_sh[1] - m_hip[1])
+        if tl > 0.05:
+            torso_tilts.append(math.degrees(math.acos(max(-1.0, min(1.0, (m_hip[1] - m_sh[1]) / tl)))))
+    is_horizontal = len(torso_tilts) >= 4 and float(np.median(torso_tilts)) > 52.0
+
     # Fusión robusta: prioriza bordes verticales (inmunes a fuga horizontal), refuerza con pies
     if manual_roll_deg is not None:
         roll_deg = float(manual_roll_deg)
         roll_source = "manual"
         roll_conf = 1.0
+    elif is_horizontal and wc < 0.72:
+        roll_deg = 0.0
+        roll_source = "ninguna"
+        roll_conf = 0.0
     elif wc >= 0.40 and feet_conf >= 0.35 and abs(wr - feet_roll) <= 8.0:
         total_w = wc * 0.72 + feet_conf * 0.28
         roll_deg = (wr * wc * 0.72 + feet_roll * feet_conf * 0.28) / max(total_w, 1e-4)

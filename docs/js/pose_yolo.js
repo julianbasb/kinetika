@@ -2,7 +2,7 @@
 // Detección multi-persona en una sola pasada (sin recorte ROI que pierda piernas en ejercicios
 // horizontales/reclinados como hip thrust, press de banca o flexiones).
 
-import { LM } from "./engine.js?v=7";
+import { LM } from "./engine.js?v=8";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.all.min.mjs";
 const ORT_WASM_PATHS = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
@@ -14,7 +14,29 @@ export const YOLO_MODEL_URLS = {
   yolo26m: "https://huggingface.co/onnx-community/yolo26m-pose-ONNX/resolve/main/onnx/model.onnx",
 };
 
+export const VITPOSE_MODEL_URLS = {
+  vitpose_s: {
+    url: "https://huggingface.co/onnx-community/vitpose-plus-small-ONNX/resolve/main/onnx/model_fp16.onnx",
+    label: "ViTPose+ S",
+    sizeMb: 66.6,
+  },
+  vitpose_b_q4: {
+    url: "https://huggingface.co/onnx-community/vitpose-base-simple/resolve/main/onnx/model_q4f16.onnx",
+    label: "ViTPose Base Q4",
+    sizeMb: 50.0,
+  },
+  vitpose_b_fp16: {
+    url: "https://huggingface.co/onnx-community/vitpose-base-simple/resolve/main/onnx/model_fp16.onnx",
+    label: "ViTPose Base FP16",
+    sizeMb: 172.1,
+  },
+};
+
 const INPUT_SIZE = 640;
+const VIT_W = 192;
+const VIT_H = 256;
+const IMAGENET_MEAN = [0.485, 0.456, 0.406];
+const IMAGENET_STD = [0.229, 0.224, 0.225];
 
 let ortPromise = null;
 let webgpuSupportPromise = null;
@@ -182,6 +204,244 @@ export async function getYoloPoseDetector(requestedKey = "yolo_auto", onProgress
 
       // Convertir cada persona COCO-17 -> topología MediaPipe-33 compatible con engine.js
       return rawPeople.map((person) => coco17ToMediaPipe33(person.kpts, aspect));
+    },
+    async detectRaw(sourceCanvas, confThresh = 0.22) {
+      const sw = sourceCanvas.width || INPUT_SIZE;
+      const sh = sourceCanvas.height || INPUT_SIZE;
+      const aspect = sw / Math.max(sh, 1);
+
+      prepCtx.fillStyle = "rgb(114,114,114)";
+      prepCtx.fillRect(0, 0, INPUT_SIZE, INPUT_SIZE);
+      const r = Math.min(INPUT_SIZE / sw, INPUT_SIZE / sh);
+      const nw = Math.max(1, Math.round(sw * r));
+      const nh = Math.max(1, Math.round(sh * r));
+      const padX = Math.floor((INPUT_SIZE - nw) / 2);
+      const padY = Math.floor((INPUT_SIZE - nh) / 2);
+      prepCtx.drawImage(sourceCanvas, 0, 0, sw, sh, padX, padY, nw, nh);
+
+      const rgba = prepCtx.getImageData(0, 0, INPUT_SIZE, INPUT_SIZE).data;
+      const hw = INPUT_SIZE * INPUT_SIZE;
+      const inv255 = 1 / 255;
+      for (let i = 0; i < hw; i++) {
+        const o = i << 2;
+        inputBuf[i] = rgba[o] * inv255;
+        inputBuf[hw + i] = rgba[o + 1] * inv255;
+        inputBuf[2 * hw + i] = rgba[o + 2] * inv255;
+      }
+
+      const tensor = new ort.Tensor("float32", inputBuf, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+      const outputs = await session.run({ [inName]: tensor });
+      const out = outputs[outName];
+      const rawPeople = parseYolo26Pose(out, padX, padY, nw, nh, confThresh);
+      return rawPeople.map((person) => ({
+        score: person.score,
+        bbox: person.bbox,
+        pose: coco17ToMediaPipe33(person.kpts, aspect),
+      }));
+    },
+  };
+
+  sessionCache[cacheKey] = detector;
+  return detector;
+}
+
+export async function getTopDownVitPoseDetector(requestedKey = "vitpose_auto", onProgress = null) {
+  const gpuOk = await hasWebGPU();
+  // Sin WebGPU usar YOLO26n directo (WASM rápido) en lugar de bloquear móvil con ViT en CPU
+  if (!gpuOk && requestedKey === "vitpose_auto") {
+    return getYoloPoseDetector("yolo26n", onProgress);
+  }
+
+  let vitKey = requestedKey;
+  if (requestedKey === "vitpose_auto") vitKey = "vitpose_s";
+  if (!VITPOSE_MODEL_URLS[vitKey]) vitKey = "vitpose_s";
+  const spec = VITPOSE_MODEL_URLS[vitKey];
+
+  const cacheKey = `topdown:${vitKey}:${gpuOk ? "webgpu" : "wasm"}`;
+  if (sessionCache[cacheKey]) return sessionCache[cacheKey];
+
+  // Etapa 1: detector rápido de cajas de persona (YOLO26n, 12.1 MB)
+  const boxDetector = await getYoloPoseDetector("yolo26n", (msg) => {
+    if (onProgress) onProgress(`[1/2 Detector] ${msg}`);
+  });
+
+  // Etapa 2: refinador de articulaciones de alta precisión (ViTPose)
+  const ort = await getOrt();
+  const bytes = await fetchModelBytes(spec.url, (msg) => {
+    if (onProgress) onProgress(`[2/2 ${spec.label}] ${msg}`);
+  });
+
+  const providers = gpuOk ? ["webgpu", "wasm"] : ["wasm"];
+  let session = null;
+  let usedEp = "wasm";
+  let lastErr = null;
+  for (const ep of providers) {
+    try {
+      if (onProgress) onProgress(`Inicializando ${spec.label} (${ep.toUpperCase()})...`);
+      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
+      usedEp = ep;
+      break;
+    } catch (err) {
+      console.warn(`ONNX ${ep} falló para ${vitKey}:`, err);
+      lastErr = err;
+    }
+  }
+  if (!session) throw lastErr || new Error(`No se pudo iniciar ${spec.label}.`);
+
+  const cropCanvas = document.createElement("canvas");
+  cropCanvas.width = VIT_W;
+  cropCanvas.height = VIT_H;
+  const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+  const vitBuf = new Float32Array(3 * VIT_H * VIT_W);
+  const inNames = session.inputNames;
+  const outName = session.outputNames[0];
+  const needsDatasetIdx = inNames.includes("dataset_index");
+
+  let prevBox = null;
+  const iou = (a, b) => {
+    const ix1 = Math.max(a[0], b[0]), iy1 = Math.max(a[1], b[1]);
+    const ix2 = Math.min(a[2], b[2]), iy2 = Math.min(a[3], b[3]);
+    const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+    const aa = Math.max(1e-6, (a[2] - a[0]) * (a[3] - a[1]));
+    const ab = Math.max(1e-6, (b[2] - b[0]) * (b[3] - b[1]));
+    return inter / Math.max(1e-6, aa + ab - inter);
+  };
+
+  async function runVitPoseOnBox(sourceCanvas, bboxNorm) {
+    const sw = sourceCanvas.width || 1;
+    const sh = sourceCanvas.height || 1;
+    const aspect = sw / Math.max(sh, 1);
+
+    const x1 = Math.max(0, bboxNorm[0]) * sw;
+    const y1 = Math.max(0, bboxNorm[1]) * sh;
+    const x2 = Math.min(1, bboxNorm[2]) * sw;
+    const y2 = Math.min(1, bboxNorm[3]) * sh;
+    const cx = 0.5 * (x1 + x2);
+    const cy = 0.5 * (y1 + y2);
+    let bw = Math.max(16, (x2 - x1) * 1.25);
+    let bh = Math.max(16, (y2 - y1) * 1.25);
+    const ar = VIT_W / VIT_H;
+    if (bw > bh * ar) bh = bw / ar;
+    else bw = bh * ar;
+    const rx1 = cx - bw / 2;
+    const ry1 = cy - bh / 2;
+
+    cropCtx.fillStyle = "rgb(123,116,103)";
+    cropCtx.fillRect(0, 0, VIT_W, VIT_H);
+    const sx = VIT_W / bw;
+    const sy = VIT_H / bh;
+    cropCtx.drawImage(sourceCanvas, -rx1 * sx, -ry1 * sy, sw * sx, sh * sy);
+
+    const rgba = cropCtx.getImageData(0, 0, VIT_W, VIT_H).data;
+    const hw = VIT_W * VIT_H;
+    const inv255 = 1 / 255;
+    for (let i = 0; i < hw; i++) {
+      const o = i << 2;
+      vitBuf[i] = (rgba[o] * inv255 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
+      vitBuf[hw + i] = (rgba[o + 1] * inv255 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
+      vitBuf[2 * hw + i] = (rgba[o + 2] * inv255 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
+    }
+
+    const feeds = { [inNames[0]]: new ort.Tensor("float32", vitBuf, [1, 3, VIT_H, VIT_W]) };
+    if (needsDatasetIdx) {
+      feeds["dataset_index"] = new ort.Tensor("int64", BigInt64Array.from([0n]), [1]);
+    }
+    const res = await session.run(feeds);
+    const hm = res[outName];
+    const [, K, H, W] = hm.dims;
+    const data = hm.data;
+    const kpts = new Array(K);
+    let confSum = 0;
+    for (let k = 0; k < K; k++) {
+      const base = k * H * W;
+      let maxV = -1e9, maxIdx = 0;
+      for (let i = 0; i < H * W; i++) {
+        const val = data[base + i];
+        if (val > maxV) {
+          maxV = val;
+          maxIdx = i;
+        }
+      }
+      const iy = Math.floor(maxIdx / W);
+      const ix = maxIdx % W;
+      let fx = ix, fy = iy;
+      if (ix > 0 && ix < W - 1) {
+        fx += Math.sign(data[base + iy * W + ix + 1] - data[base + iy * W + ix - 1]) * 0.25;
+      }
+      if (iy > 0 && iy < H - 1) {
+        fy += Math.sign(data[base + (iy + 1) * W + ix] - data[base + (iy - 1) * W + ix]) * 0.25;
+      }
+      const ox = (rx1 + ((fx + 0.5) / W) * bw) / sw;
+      const oy = (ry1 + ((fy + 0.5) / H) * bh) / sh;
+      const rawC = Math.max(0, Math.min(1, maxV));
+      confSum += rawC;
+      // En heatmaps gaussianos de ViTPose un pico de 0.55–0.70 (típico bajo colchoneta/máquina)
+      // indica localización fiable; re-escalamos suavemente para evitar que el clamp óseo lo deforme.
+      const vis = rawC >= 0.28 ? Math.min(0.99, rawC * 1.32) : rawC;
+      kpts[k] = [ox, oy, vis];
+    }
+    return {
+      pose: coco17ToMediaPipe33(kpts, aspect),
+      meanConf: confSum / Math.max(K, 1),
+    };
+  }
+
+  const detector = {
+    modelKey: vitKey,
+    delegate: usedEp.toUpperCase(),
+    label: `YOLO26N + ${spec.label.toUpperCase()}`,
+    isGpu: usedEp === "webgpu",
+    resetTracking() {
+      prevBox = null;
+    },
+    async detect(sourceCanvas, confThresh = 0.22) {
+      const dets = await boxDetector.detectRaw(sourceCanvas, confThresh);
+      if (!dets.length) return [];
+
+      // Elegir la persona principal (tamaño, centralidad y continuidad con el frame anterior)
+      let bestIdx = 0;
+      let bestScore = -1;
+      let maxArea = 1e-4;
+      const areas = dets.map((d) => Math.max(0, d.bbox[2] - d.bbox[0]) * Math.max(0, d.bbox[3] - d.bbox[1]));
+      for (const a of areas) if (a > maxArea) maxArea = a;
+
+      for (let i = 0; i < dets.length; i++) {
+        const b = dets[i].bbox;
+        const areaNorm = areas[i] / maxArea;
+        const cx = 0.5 * (b[0] + b[2]), cy = 0.5 * (b[1] + b[3]);
+        const cent = Math.max(0, 1 - Math.hypot(cx - 0.5, cy - 0.5) / 0.72);
+        const cont = prevBox ? iou(b, prevBox) : 0.5;
+        const sc = areaNorm * 0.48 + cent * 0.22 + cont * 0.30;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestIdx = i;
+        }
+      }
+
+      const target = dets[bestIdx];
+      // Suavizado ligero EMA del recorte para estabilizar los heatmaps de ViTPose sin retardo
+      let box = target.bbox;
+      if (prevBox && iou(box, prevBox) > 0.35) {
+        const a = 0.65;
+        box = [
+          prevBox[0] * (1 - a) + box[0] * a,
+          prevBox[1] * (1 - a) + box[1] * a,
+          prevBox[2] * (1 - a) + box[2] * a,
+          prevBox[3] * (1 - a) + box[3] * a,
+        ];
+      }
+      prevBox = box;
+
+      const refined = await runVitPoseOnBox(sourceCanvas, box);
+      const outPoses = [];
+      for (let i = 0; i < dets.length; i++) {
+        if (i === bestIdx && refined.meanConf >= 0.25) {
+          outPoses.push(refined.pose);
+        } else {
+          outPoses.push(dets[i].pose);
+        }
+      }
+      return outPoses;
     },
   };
 

@@ -2,8 +2,8 @@ import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary, estimateRollFromImageDataList,
-} from "./engine.js?v=7";
-import { getYoloPoseDetector } from "./pose_yolo.js?v=7";
+} from "./engine.js?v=8";
+import { getYoloPoseDetector, getTopDownVitPoseDetector } from "./pose_yolo.js?v=8";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -136,7 +136,8 @@ function applyReport(report, isDemo = false, preserveFrame = false) {
   } else {
     const extraIso = iso && iso.distractor_people_count > 0 ? ` · ${iso.distractor_people_count} fondo desc.` : "";
     const extraRef = ref && ref.reconstructed_frames > 0 ? ` · ${ref.reconstructed_frames} fr. est.` : "";
-    badge.textContent = `Sujeto aislado · ${meta.detection_rate ?? 100}% tracking${extraIso}${extraRef}`;
+    const engTag = meta.engine_label ? `${meta.engine_label} · ` : "";
+    badge.textContent = `${engTag}${meta.detection_rate ?? 100}% tracking${extraIso}${extraRef}`;
     badge.className = "status-tag status-live";
   }
   const camParts = [];
@@ -151,9 +152,12 @@ function applyReport(report, isDemo = false, preserveFrame = false) {
   const camExtra = camParts.length ? `, ${camParts.join(", ")}` : "";
   $("source-filename").textContent = `${ex.name_es} · ${meta.filename} (${meta.duration_s}s, vista ${meta.view_plane}${camExtra})`;
 
-  // Sincronizar control manual de nivelado de suelo solo en vídeos reales
+  // Sincronizar control manual de nivelado de suelo solo cuando haya suelo detectado o ajuste activo
   const floorWrap = $("floor-adjust-wrap");
-  if (!isDemo && !meta.is_demo && state.rawPoses && cam) {
+  const showFloorControls = !isDemo && !meta.is_demo && state.rawPoses && cam && (
+    (cam.floor_y_norm !== null && cam.floor_y_norm !== undefined) || cam.roll_source === "manual" || $("opt-floor")?.checked
+  );
+  if (showFloorControls) {
     floorWrap.hidden = false;
     const r = Number(cam.roll_deg || 0);
     $("floor-roll-slider").value = String(Math.max(-20, Math.min(20, Math.round(r * 2) / 2)));
@@ -478,14 +482,11 @@ function drawFloorReference(fd, rep, box) {
   const cam = rep.meta?.camera;
   if (!cam || !$("opt-floor")?.checked) return;
   const rollDeg = Number(cam.roll_deg || 0);
+  const isManual = cam.roll_source === "manual";
+  // No inventar una línea de suelo móvil pegada a los tobillos (p.ej. en hip thrust sobre máquina o press)
+  if ((cam.floor_y_norm === null || cam.floor_y_norm === undefined) && !isManual) return;
+  const anchorY = cam.floor_y_norm !== null && cam.floor_y_norm !== undefined ? cam.floor_y_norm : 0.89;
   const rad = (rollDeg * Math.PI) / 180;
-  let anchorY = cam.floor_y_norm;
-  if (anchorY === null || anchorY === undefined) {
-    const ys = [LM.LEFT_HEEL, LM.RIGHT_HEEL, LM.LEFT_ANKLE, LM.RIGHT_ANKLE]
-      .filter((i) => (fd.landmarks[i]?.[3] ?? 0) >= 0.45)
-      .map((i) => fd.landmarks[i][1]);
-    anchorY = ys.length ? Math.min(0.95, Math.max(...ys)) : 0.89;
-  }
   const cx = box.x + box.w * 0.5;
   const cy = box.y + box.h * anchorY;
   const halfSpan = box.w * 0.44;
@@ -771,6 +772,7 @@ async function processVideoInBrowser(file) {
     if (!dur || !Number.isFinite(dur) || dur < 0.3) throw new Error("Duración del vídeo inválida o demasiado corta.");
 
     const modelKey = $("model-select").value;
+    const wantsVit = modelKey.startsWith("vitpose");
     const wantsYolo = modelKey.startsWith("yolo");
     $("loading-bar").style.width = "6%";
 
@@ -778,7 +780,30 @@ async function processVideoInBrowser(file) {
     let landmarker = null;
     let activeEngineLabel = modelKey;
 
-    if (wantsYolo) {
+    if (wantsVit) {
+      $("loading-title").textContent = "Cargando YOLO26n + ViTPose...";
+      $("loading-sub").textContent = "Primera vez: descarga los modelos a la caché local de tu navegador.";
+      await yieldUI();
+      try {
+        yoloDetector = await getTopDownVitPoseDetector(modelKey, (msg) => {
+          $("loading-sub").textContent = msg;
+        });
+        if (yoloDetector.resetTracking) yoloDetector.resetTracking();
+        activeEngineLabel = `${yoloDetector.label || yoloDetector.modelKey.toUpperCase()} · ${yoloDetector.delegate}`;
+      } catch (vitErr) {
+        console.warn("ViTPose no disponible, usando YOLO26m como respaldo:", vitErr);
+        try {
+          yoloDetector = await getYoloPoseDetector("yolo_auto", (msg) => {
+            $("loading-sub").textContent = msg;
+          });
+          activeEngineLabel = `${yoloDetector.modelKey.toUpperCase()} · ${yoloDetector.delegate}`;
+        } catch (yoloErr) {
+          console.warn("YOLO26 no disponible, usando MediaPipe Full como respaldo:", yoloErr);
+          landmarker = await getLandmarker("full", false);
+          activeEngineLabel = `MediaPipe full · ${landmarker._kinetikaDelegate}`;
+        }
+      }
+    } else if (wantsYolo) {
       $("loading-title").textContent = "Cargando YOLO26 Pose...";
       $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché local de tu navegador.";
       await yieldUI();
@@ -957,6 +982,7 @@ async function processVideoInBrowser(file) {
       manual_roll_deg: null,
       world_poses: worldPoses,
       reconstructed_joints: reconstructed,
+      engine_label: activeEngineLabel,
       is_demo: false,
     };
 
@@ -1077,7 +1103,15 @@ document.querySelectorAll(".speed-btn").forEach((b) => {
     videoEl.playbackRate = state.speed;
   };
 });
-["opt-isolate", "opt-skeleton", "opt-trails", "opt-angles", "opt-ghost", "opt-color-fault", "opt-floor"].forEach((id) => { $(id).onchange = drawCurrentFrame; });
+["opt-isolate", "opt-skeleton", "opt-trails", "opt-angles", "opt-ghost", "opt-color-fault", "opt-floor"].forEach((id) => {
+  $(id).onchange = () => {
+    if (id === "opt-floor" && state.report && state.rawPoses && !state.report.meta?.is_demo) {
+      const cam = state.report.meta?.camera;
+      $("floor-adjust-wrap").hidden = !($("opt-floor").checked || (cam && (cam.floor_y_norm !== null && cam.floor_y_norm !== undefined || cam.roll_source === "manual")));
+    }
+    drawCurrentFrame();
+  };
+});
 $("floor-roll-slider").oninput = (e) => {
   if (!state.rawMeta) return;
   state.rawMeta.manual_roll_deg = Number(e.target.value);

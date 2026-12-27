@@ -820,7 +820,7 @@ function estimateRollFromFeet(poses, aspect = 1.0, maxAngleDeg = 22.0) {
     const tLen = Math.hypot(midSh[0] - midHip[0], midSh[1] - midHip[1]);
     if (tLen < 0.05) continue;
     const torsoAng = (Math.acos(clamp((midHip[1] - midSh[1]) / tLen, -1, 1)) * 180) / Math.PI;
-    if (torsoAng > 68.0) continue;
+    if (torsoAng > 50.0) continue;
 
     if ((p[LM.LEFT_ANKLE][3] ?? 1) >= 0.55 && (p[LM.RIGHT_ANKLE][3] ?? 1) >= 0.55) {
       const al = toIsotropicXY(p[LM.LEFT_ANKLE], aspect);
@@ -928,11 +928,27 @@ export function estimateCameraContext(poses, worldPoses = [], opts = {}) {
   const wr = wallRollDeg === null || wallRollDeg === undefined ? 0.0 : Number(wallRollDeg);
   const wc = wallRollDeg === null || wallRollDeg === undefined ? 0.0 : Number(wallConf || 0);
 
+  // En ejercicios predominantemente horizontales (hip thrust en máquina, press de banca, flexiones),
+  // ignorar bordes de máquinas/fondos salvo que la confianza sea muy alta.
+  const torsoTilts = [];
+  for (let i = 0; i < poses.length; i++) {
+    const p = poses[i];
+    const mSh = toIsotropicXY([0.5 * (p[LM.LEFT_SHOULDER][0] + p[LM.RIGHT_SHOULDER][0]), 0.5 * (p[LM.LEFT_SHOULDER][1] + p[LM.RIGHT_SHOULDER][1])], aspect);
+    const mHip = toIsotropicXY([0.5 * (p[LM.LEFT_HIP][0] + p[LM.RIGHT_HIP][0]), 0.5 * (p[LM.LEFT_HIP][1] + p[LM.RIGHT_HIP][1])], aspect);
+    const tl = Math.hypot(mSh[0] - mHip[0], mSh[1] - mHip[1]);
+    if (tl > 0.05) torsoTilts.push((Math.acos(clamp((mHip[1] - mSh[1]) / tl, -1, 1)) * 180) / Math.PI);
+  }
+  const isHorizontalExercise = torsoTilts.length >= 4 && median(torsoTilts) > 52.0;
+
   let rollDeg = 0.0, rollSource = "ninguna", rollConf = 0.0;
   if (manualRollDeg !== null && manualRollDeg !== undefined && Number.isFinite(Number(manualRollDeg))) {
     rollDeg = Number(manualRollDeg);
     rollSource = "manual";
     rollConf = 1.0;
+  } else if (isHorizontalExercise && wc < 0.72) {
+    rollDeg = 0.0;
+    rollSource = "ninguna";
+    rollConf = 0.0;
   } else if (wc >= 0.40 && feet.conf >= 0.35 && Math.abs(wr - feet.roll_deg) <= 8.0) {
     const totalW = wc * 0.72 + feet.conf * 0.28;
     rollDeg = (wr * wc * 0.72 + feet.roll_deg * feet.conf * 0.28) / Math.max(totalW, 1e-4);
@@ -2145,6 +2161,7 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
       isolation: videoMeta.isolation || null,
       refinement: videoMeta.refinement || null,
       camera: camCtx,
+      engine_label: videoMeta.engine_label || null,
     },
     exercise: {
       id: spec.id, name_es: spec.name_es, category: spec.category,

@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
@@ -44,11 +44,13 @@
         </select>
       </label>
 
-      <label class="select-group" for="model-select" title="YOLO26 Pose detecta cuerpo completo incluso en ejercicios horizontales o con máquinas (Hip thrust, press, flexiones)">
+      <label class="select-group" for="model-select" title="ViTPose+ S refina la pose sobre la persona detectada por YOLO26n para máxima precisión en cadera y rodillas (WebGPU). En dispositivos sin WebGPU usa YOLO26n automáticamente.">
         <span>Modelo pose</span>
         <select id="model-select">
-          <option value="yolo_auto" selected>YOLO26 Pose (Recomendado)</option>
-          <option value="yolo26m">YOLO26m Pose (Máx. precisión)</option>
+          <option value="vitpose_auto" selected>ViTPose+ S (Máx. precisión · Rec.)</option>
+          <option value="vitpose_b_fp16">ViTPose Base FP16 (172 MB · GPU)</option>
+          <option value="vitpose_b_q4">ViTPose Base Q4 (50 MB · Ligero)</option>
+          <option value="yolo26m">YOLO26m Pose (Rápido · 1 etapa)</option>
           <option value="yolo26s">YOLO26s Pose (Equilibrado)</option>
           <option value="yolo26n">YOLO26n Pose (Rápido / móvil)</option>
           <option value="heavy">MediaPipe Heavy (3D)</option>
@@ -153,7 +155,7 @@
         <label class="toggle-chip"><input id="opt-angles" type="checkbox" checked /> Ángulos</label>
         <label class="toggle-chip"><input id="opt-ghost" type="checkbox" checked /> Fantasma ideal</label>
         <label class="toggle-chip"><input id="opt-color-fault" type="checkbox" checked /> Alertas</label>
-        <label class="toggle-chip" title="Muestra la línea de suelo nivelado usada para corregir la inclinación de cámara"><input id="opt-floor" type="checkbox" checked /> Nivel suelo</label>
+        <label class="toggle-chip" title="Muestra la línea de suelo nivelado cuando los pies están apoyados en plano (opcional)"><input id="opt-floor" type="checkbox" /> Nivel suelo</label>
         <div id="floor-adjust-wrap" class="floor-adjust" hidden title="Ajusta manualmente el ángulo del suelo si el fondo confunde la detección automática">
           <span>Suelo</span>
           <input id="floor-roll-slider" type="range" min="-20" max="20" step="0.5" value="0" aria-label="Inclinación del suelo en grados" />
@@ -311,6 +313,6 @@
   </main>
 
   <div id="toast" class="toast" hidden></div>
-  <script type="module" src="js/app.js?v=7"></script>
+  <script type="module" src="js/app.js?v=8"></script>
 </body>
 </html>
