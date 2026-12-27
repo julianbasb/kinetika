@@ -254,14 +254,14 @@ def _enforce_bone_lengths(
             lo = target_len * (1.0 - tolerance)
             hi = target_len * (1.0 + tolerance)
             vis_c = float(p[child, 3])
-            # En proyecciones oblicuas se permite acortamiento hasta ~0.62*L si la confianza es muy alta
-            if vis_c >= 0.80:
-                lo = target_len * 0.62
-                hi = target_len * 1.18
+            # Respetar detecciones de alta confianza frente a cambios de zoom o perspectiva oblicua
+            if vis_c >= 0.78:
+                lo = target_len * 0.56
+                hi = target_len * 1.32
             if cur_len < lo or cur_len > hi:
                 clamped_len = lo if cur_len < lo else hi
                 # Mezclar suavemente hacia target_len para evitar saltos bruscos
-                blend = 0.85 if vis_c < 0.65 else 0.65
+                blend = 0.85 if vis_c < 0.65 else 0.45
                 final_len = cur_len * (1.0 - blend) + clamped_len * blend
                 ang = _angle2d(p[parent], p[child])
                 p[child, 0] = float(p[parent, 0]) + math.cos(ang) * final_len

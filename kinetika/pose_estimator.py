@@ -203,10 +203,10 @@ def extract_poses_from_video(
         isolated_world.append(matched_w)
 
     detected_raw = sum(1 for p in isolated_seq if p is not None)
-    filled_seq = _interpolate_missing(isolated_seq, max_gap=10)
-    filled_world = _interpolate_missing(isolated_world, max_gap=10)
+    filled_seq = _interpolate_missing(isolated_seq, max_gap=14)
+    filled_world = _interpolate_missing(isolated_world, max_gap=14)
 
-    smoother = PoseSmoother(min_cutoff=1.8, beta=0.055, d_cutoff=1.0)
+    smoother = PoseSmoother(min_cutoff=3.4, beta=0.14, d_cutoff=1.0)
     poses: List[np.ndarray] = []
     world_poses: List[Optional[np.ndarray]] = []
     timestamps: List[float] = []

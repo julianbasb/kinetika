@@ -113,17 +113,21 @@ def select_primary_subject(
             continue
 
         used_tracks = set()
-        # Ordenar candidatos de mayor a menor área para priorizar emparejamiento del sujeto grande
-        scored_cands = sorted(
+        # Ordenar candidatos priorizando tamaño y visibilidad, y deduplicar cajas solapadas
+        raw_scored = sorted(
             [(pose, _pose_metrics(pose), _pose_bbox(pose)) for pose in cands],
-            key=lambda x: x[1]["area"],
+            key=lambda x: x[1]["area"] * (0.5 + x[1]["vis"]),
             reverse=True,
         )
+        scored_cands = []
+        for item in raw_scored:
+            if item[1]["valid"] < 0.5 or item[1]["area"] < 0.012:
+                continue
+            if any(_iou(item[2], prev[2]) > 0.55 for prev in scored_cands):
+                continue
+            scored_cands.append(item)
 
         for pose, m, bbox in scored_cands:
-            if m["valid"] < 0.5 or m["area"] < 0.012:
-                continue
-
             best_t: Optional[_Tracklet] = None
             best_affinity = -1.0
             for tr in tracklets:
@@ -136,7 +140,8 @@ def select_primary_subject(
                 if dist > max_center_dist * (1.0 + gap * 0.08):
                     continue
                 overlap = _iou(bbox, tr.last_bbox)
-                affinity = overlap * 1.4 + max(0.0, 1.0 - dist / max_center_dist)
+                stab_bonus = min(0.35, len(tr.observations) / 45.0)
+                affinity = overlap * 1.4 + max(0.0, 1.0 - dist / max_center_dist) + stab_bonus
                 if affinity > best_affinity:
                     best_affinity = affinity
                     best_t = tr
@@ -212,21 +217,63 @@ def select_primary_subject(
 
     scored_tracks.sort(key=lambda x: x[0], reverse=True)
     best_score, winner, win_stats = scored_tracks[0]
-    second_score = scored_tracks[1][0] if len(scored_tracks) > 1 else 0.0
-    margin = max(0.0, best_score - second_score)
-    conf = min(0.99, 0.55 + margin * 0.9) if len(scored_tracks) > 1 else 0.98
 
-    isolated: List[Optional[np.ndarray]] = [winner.observations.get(i) for i in range(n_frames)]
-    distractors = sum(
-        len(tr.observations) for _, tr, _ in scored_tracks[1:]
-    )
+    # Unir fragmentos (tracklets) del mismo sujeto principal separados por oclusiones o paneos breves
+    stitched_obs: Dict[int, np.ndarray] = dict(winner.observations)
+    merged_ids = {winner.track_id}
+    winner_area = max(win_stats["area_pct"] / 100.0, 1e-4)
+    stitched_more = True
+    while stitched_more:
+        stitched_more = False
+        cur_keys = sorted(stitched_obs.keys())
+        for _, cand_tr, cand_st in scored_tracks[1:]:
+            if cand_tr.track_id in merged_ids:
+                continue
+            cand_area = cand_st["area_pct"] / 100.0
+            area_ratio = cand_area / winner_area
+            if area_ratio < 0.45 or area_ratio > 2.2:
+                continue
+            c_keys = sorted(cand_tr.observations.keys())
+            overlap_cnt = sum(1 for k in c_keys if k in stitched_obs)
+            if overlap_cnt > min(3, int(len(c_keys) * 0.15)):
+                continue
+            min_gap = 10**9
+            pair_a = None
+            pair_b = None
+            for ck in (c_keys[0], c_keys[-1]):
+                for wk in cur_keys:
+                    g = abs(ck - wk)
+                    if g < min_gap:
+                        min_gap = g
+                        pair_a = cand_tr.observations[ck]
+                        pair_b = stitched_obs[wk]
+            if pair_a is None or pair_b is None or min_gap > max(48, max_gap_frames * 3):
+                continue
+            ma, mb = _pose_metrics(pair_a), _pose_metrics(pair_b)
+            dist = math.hypot(ma["cx"] - mb["cx"], ma["cy"] - mb["cy"])
+            ov = _iou(_pose_bbox(pair_a), _pose_bbox(pair_b))
+            if dist <= 0.30 or ov >= 0.22:
+                for k, p in cand_tr.observations.items():
+                    if k not in stitched_obs:
+                        stitched_obs[k] = p
+                merged_ids.add(cand_tr.track_id)
+                stitched_more = True
+
+    remaining = [(sc, tr, st) for sc, tr, st in scored_tracks if tr.track_id not in merged_ids]
+    second_score = remaining[0][0] if remaining else 0.0
+    margin = max(0.0, best_score - second_score)
+    conf = min(0.99, 0.55 + margin * 0.9) if remaining else 0.98
+
+    isolated: List[Optional[np.ndarray]] = [stitched_obs.get(i) for i in range(n_frames)]
+    distractors = sum(len(tr.observations) for _, tr, _ in remaining)
+    final_persistence = round((len(stitched_obs) / max(n_frames, 1)) * 100.0, 1)
 
     stats = {
-        "tracks_found": len(tracklets),
+        "tracks_found": 1 + len(remaining),
         "max_people_in_frame": max_people_in_frame,
         "distractors_filtered_frames": distractors,
-        "distractor_people_count": max(0, len(tracklets) - 1),
-        "winner_persistence_pct": win_stats["persistence_pct"],
+        "distractor_people_count": len(remaining),
+        "winner_persistence_pct": final_persistence,
         "winner_area_pct": win_stats["area_pct"],
         "isolation_confidence": round(conf, 2),
     }

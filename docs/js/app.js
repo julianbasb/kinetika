@@ -2,7 +2,8 @@ import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary, estimateRollFromImageDataList,
-} from "./engine.js?v=6";
+} from "./engine.js?v=7";
+import { getYoloPoseDetector } from "./pose_yolo.js?v=7";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -770,20 +771,48 @@ async function processVideoInBrowser(file) {
     if (!dur || !Number.isFinite(dur) || dur < 0.3) throw new Error("Duración del vídeo inválida o demasiado corta.");
 
     const modelKey = $("model-select").value;
+    const wantsYolo = modelKey.startsWith("yolo");
     $("loading-bar").style.width = "6%";
-    $("loading-title").textContent = `Cargando MediaPipe (${modelKey})...`;
-    $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché de tu navegador.";
-    await yieldUI();
-    let landmarker = await getLandmarker(modelKey, false);
 
-    // Escalar inferencia a máx 720px para mejorar detección de brazos/muñecas parcialmente ocultos
+    let yoloDetector = null;
+    let landmarker = null;
+    let activeEngineLabel = modelKey;
+
+    if (wantsYolo) {
+      $("loading-title").textContent = "Cargando YOLO26 Pose...";
+      $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché local de tu navegador.";
+      await yieldUI();
+      try {
+        yoloDetector = await getYoloPoseDetector(modelKey, (msg) => {
+          $("loading-sub").textContent = msg;
+        });
+        activeEngineLabel = `${yoloDetector.modelKey.toUpperCase()} · ${yoloDetector.delegate}`;
+      } catch (yoloErr) {
+        console.warn("YOLO26 Pose no disponible, usando MediaPipe Full como respaldo:", yoloErr);
+        $("loading-title").textContent = "Cargando MediaPipe (full)...";
+        $("loading-sub").textContent = "Respaldo automático activado.";
+        await yieldUI();
+        landmarker = await getLandmarker("full", false);
+        activeEngineLabel = `MediaPipe full · ${landmarker._kinetikaDelegate}`;
+      }
+    } else {
+      $("loading-title").textContent = `Cargando MediaPipe (${modelKey})...`;
+      $("loading-sub").textContent = "Primera vez: descarga el modelo a la caché de tu navegador.";
+      await yieldUI();
+      landmarker = await getLandmarker(modelKey, false);
+      activeEngineLabel = `MediaPipe ${modelKey} · ${landmarker._kinetikaDelegate}`;
+    }
+
+    // Escalar inferencia a máx 720px para mejorar detección de extremidades parcialmente ocultas
     const srcW = probe.videoWidth || 720;
     const srcH = probe.videoHeight || 405;
     const scale = Math.min(1, 720 / Math.max(srcW, srcH));
     inferCanvas.width = Math.max(2, Math.round(srcW * scale));
     inferCanvas.height = Math.max(2, Math.round(srcH * scale));
 
-    const sampleFps = dur > 25 ? 12 : 15;
+    // Ajustar FPS de muestreo: en CPU WASM usar 8–10 FPS para mantener el análisis ágil
+    const isSlowCpuYolo = Boolean(yoloDetector && !yoloDetector.isGpu);
+    const sampleFps = isSlowCpuYolo ? (dur > 18 ? 8 : 10) : (dur > 25 ? 12 : 15);
     const maxDur = Math.min(dur, 45);
     const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
     const aspect = srcW / Math.max(srcH, 1);
@@ -806,7 +835,7 @@ async function processVideoInBrowser(file) {
     const allTs = [];
 
     $("loading-title").textContent = `Analizando «${file.name}»...`;
-    $("loading-sub").textContent = `0/${totalSteps} fotogramas · Motor ${landmarker._kinetikaDelegate}`;
+    $("loading-sub").textContent = `0/${totalSteps} fotogramas · ${activeEngineLabel}`;
     await yieldUI();
 
     for (let i = 0; i < totalSteps; i++) {
@@ -825,42 +854,50 @@ async function processVideoInBrowser(file) {
         } catch {}
       }
 
-      state.globalLastTsMs += Math.max(1, Math.round(1000 / sampleFps));
+      const cands = [];
+      const wcands = [];
 
-      let result;
-      try {
-        result = landmarker.detectForVideo(inferCanvas, state.globalLastTsMs);
-      } catch (infErr) {
-        // Si el delegado GPU falla en la primera inferencia (común en algunos drivers WebGL), reintentar en CPU
-        if (landmarker._kinetikaDelegate !== "CPU") {
-          console.warn("Reintentando inferencia con delegado CPU:", infErr);
-          landmarker = await getLandmarker(modelKey, true);
-          state.globalLastTsMs += 50;
+      if (yoloDetector) {
+        const yoloPoses = await yoloDetector.detect(inferCanvas, 0.22);
+        for (const p of yoloPoses) {
+          cands.push(p);
+          wcands.push(null);
+        }
+      } else {
+        state.globalLastTsMs += Math.max(1, Math.round(1000 / sampleFps));
+        let result;
+        try {
           result = landmarker.detectForVideo(inferCanvas, state.globalLastTsMs);
-        } else {
-          throw infErr;
+        } catch (infErr) {
+          if (landmarker._kinetikaDelegate !== "CPU") {
+            console.warn("Reintentando inferencia con delegado CPU:", infErr);
+            landmarker = await getLandmarker(modelKey, true);
+            activeEngineLabel = `MediaPipe ${modelKey} · CPU`;
+            state.globalLastTsMs += 50;
+            result = landmarker.detectForVideo(inferCanvas, state.globalLastTsMs);
+          } else {
+            throw infErr;
+          }
+        }
+        const rawLms = result.landmarks || [];
+        const rawWorld = result.worldLandmarks || [];
+        for (let pi = 0; pi < rawLms.length; pi++) {
+          cands.push(rawLms[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
+          wcands.push(
+            pi < rawWorld.length && rawWorld[pi]?.length >= 33
+              ? rawWorld[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1])
+              : null
+          );
         }
       }
 
-      const rawLms = result.landmarks || [];
-      const rawWorld = result.worldLandmarks || [];
-      const cands = [];
-      const wcands = [];
-      for (let pi = 0; pi < rawLms.length; pi++) {
-        cands.push(rawLms[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1]));
-        wcands.push(
-          pi < rawWorld.length && rawWorld[pi]?.length >= 33
-            ? rawWorld[pi].map((p) => [p.x, p.y, p.z ?? 0, p.visibility ?? 1])
-            : null
-        );
-      }
       candsPerFrame.push(cands);
       worldCandsPerFrame.push(wcands);
       allTs.push(t);
 
       const pct = Math.min(99, 6 + Math.round(((i + 1) / totalSteps) * 93));
       $("loading-bar").style.width = `${pct}%`;
-      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · ${cands.length} persona(s) · ${landmarker._kinetikaDelegate}`;
+      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · ${cands.length} persona(s) · ${activeEngineLabel}`;
       if (i % 2 === 0 || i === totalSteps - 1) await yieldUI();
     }
 
@@ -878,9 +915,11 @@ async function processVideoInBrowser(file) {
       return null;
     });
     const detRaw = isolated.filter(Boolean).length;
-    const filled = interpolateMissing(isolated, 10);
-    const filledWorld = interpolateMissing(isolatedWorld, 10);
-    const smoother = new PoseSmoother(1.8, 0.055, 1.0, 0.25);
+    const filled = interpolateMissing(isolated, 14);
+    const filledWorld = interpolateMissing(isolatedWorld, 14);
+    // Suavizado ligero One-Euro (alta frecuencia de corte para no introducir retardo de fase ni aplanar picos;
+    // el suavizado principal de fase cero lo aplica Savitzky-Golay dentro de refinePoseSequence).
+    const smoother = new PoseSmoother(3.4, 0.14, 1.0, 0.25);
     const posesRaw = [], worldPoses = [], timestamps = [];
     filled.forEach((p, idx) => {
       if (!p) return;

@@ -1015,7 +1015,7 @@ EXERCISES: Dict[str, ExerciseSpec] = {
         start_angle_ideal=94.0,
         peak_angle_ideal=178.0,
         peak_tolerance_full=10.0,
-        min_rom_for_rep=32.0,
+        min_rom_for_rep=26.0,
         ideal_eccentric_s=(1.2, 2.5),
         ideal_concentric_s=(0.7, 1.5),
         key_joints_overlay=["hip", "knee", "torso_tilt"],
@@ -1215,15 +1215,18 @@ _EXERCISE_PROTOTYPES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
         "corr_elbow_sh": (0.82, 0.36, 1.3),
     },
     "pushup": {
-        "torso_med": (78.0, 15.0, 2.6),
-        "elbow_r": (72.0, 26.0, 1.5),
-        "hip_y_norm_r": (0.48, 0.24, 2.0),
+        "torso_med": (78.0, 15.0, 2.5),
+        "elbow_r": (72.0, 26.0, 1.6),
+        "hip_r": (14.0, 26.0, 0.9),
+        "knee_med": (168.0, 22.0, 2.0),
+        "hip_y_norm_r": (0.48, 0.24, 1.9),
         "sh_y_norm_r": (0.72, 0.28, 1.6),
         "knee_r": (8.0, 16.0, 1.2),
     },
     "bench_press": {
         "torso_med": (84.0, 14.0, 2.6),
-        "elbow_r": (78.0, 26.0, 1.5),
+        "elbow_r": (78.0, 26.0, 1.6),
+        "hip_r": (10.0, 16.0, 1.5),
         "hip_y_norm_r": (0.04, 0.12, 2.2),
         "sh_y_norm_r": (0.06, 0.14, 1.7),
         "knee_r": (10.0, 18.0, 1.0),
@@ -1254,14 +1257,14 @@ _EXERCISE_PROTOTYPES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
         "knee_hip_ratio": (0.42, 0.24, 1.8),
     },
     "hip_thrust": {
-        "torso_med": (64.0, 18.0, 1.6),
-        "torso_max": (85.0, 15.0, 1.6),
-        "hip_r": (76.0, 28.0, 2.5),
-        "knee_r": (14.0, 18.0, 1.9),
-        "knee_med": (94.0, 24.0, 1.9),
-        "elbow_r": (10.0, 16.0, 2.0),
-        "hip_y_norm_r": (0.62, 0.28, 1.8),
-        "sh_y_norm_r": (0.08, 0.16, 2.2),
+        "torso_med": (62.0, 20.0, 1.8),
+        "torso_max": (78.0, 18.0, 1.5),
+        "hip_r": (60.0, 28.0, 2.3),
+        "knee_r": (16.0, 18.0, 1.6),
+        "knee_med": (92.0, 22.0, 2.5),
+        "elbow_r": (18.0, 26.0, 1.0),
+        "hip_y_norm_r": (0.55, 0.28, 1.5),
+        "sh_y_norm_r": (0.14, 0.24, 1.1),
     },
 }
 
@@ -1352,7 +1355,7 @@ def auto_detect_exercise_detailed(frames: List[Dict]) -> Tuple[str, float, List[
                 continue
             if fkey in ("el_to_wr_ratio", "wr_above_hip_min") and ft["has_arm_rel"] < 0.5:
                 continue
-            if fkey == "knee_med" and ft["elbow_r"] < 20.0:
+            if fkey == "knee_med" and ex_id == "cable_row" and ft["elbow_r"] < 20.0:
                 continue
             val = ft[fkey]
             z = min(abs(val - mu) / max(sigma, 1e-4), 3.0)

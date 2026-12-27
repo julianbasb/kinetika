@@ -219,10 +219,23 @@ export function selectPrimarySubject(candidatesPerFrame, maxCenterDist = 0.24, m
     if (cands.length > maxPeople) maxPeople = cands.length;
     if (!cands.length) continue;
     const used = new Set();
-    const scored = cands
+    const rawScored = cands
       .map((pose) => ({ pose, m: poseMetrics(pose) }))
       .filter((x) => x.m.valid && x.m.area >= 0.012)
-      .sort((a, b) => b.m.area - a.m.area);
+      .sort((a, b) => b.m.area * (0.5 + b.m.vis) - a.m.area * (0.5 + a.m.vis));
+
+    // Deduplicar posibles detecciones solapadas de la misma persona en el mismo fotograma
+    const scored = [];
+    for (const item of rawScored) {
+      let dup = false;
+      for (const prev of scored) {
+        if (iouBox(item.m.bbox, prev.m.bbox) > 0.55) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) scored.push(item);
+    }
 
     for (const { pose, m } of scored) {
       let bestT = null, bestAff = -1;
@@ -232,7 +245,8 @@ export function selectPrimarySubject(candidatesPerFrame, maxCenterDist = 0.24, m
         if (gap <= 0 || gap > maxGap) continue;
         const dist = Math.hypot(m.cx - tr.cx, m.cy - tr.cy);
         if (dist > maxCenterDist * (1 + gap * 0.08)) continue;
-        const aff = iouBox(m.bbox, tr.bbox) * 1.4 + Math.max(0, 1 - dist / maxCenterDist);
+        const stabBonus = Math.min(0.35, tr.obs.size / 45);
+        const aff = iouBox(m.bbox, tr.bbox) * 1.4 + Math.max(0, 1 - dist / maxCenterDist) + stabBonus;
         if (aff > bestAff) {
           bestAff = aff;
           bestT = tr;
@@ -288,17 +302,62 @@ export function selectPrimarySubject(candidatesPerFrame, maxCenterDist = 0.24, m
   metaTracks.sort((a, b) => b.score - a.score);
 
   const winner = metaTracks[0];
-  const second = metaTracks[1] ? metaTracks[1].score : 0;
-  const conf = metaTracks.length > 1 ? Math.min(0.99, 0.55 + Math.max(0, winner.score - second) * 0.9) : 0.98;
-  const isolated = Array.from({ length: nFrames }, (_, i) => winner.tr.obs.get(i) || null);
+  // Unir fragmentos (tracklets) del mismo sujeto principal separados por oclusiones o paneos breves
+  const stitchedObs = new Map(winner.tr.obs);
+  const mergedIds = new Set([winner.tr.id]);
+  let stitchedMore = true;
+  while (stitchedMore) {
+    stitchedMore = false;
+    const curKeys = [...stitchedObs.keys()].sort((a, b) => a - b);
+    for (const cand of metaTracks) {
+      if (mergedIds.has(cand.tr.id)) continue;
+      const areaRatio = cand.medArea / Math.max(winner.medArea, 1e-4);
+      if (areaRatio < 0.45 || areaRatio > 2.2) continue;
+      const cKeys = [...cand.tr.obs.keys()].sort((a, b) => a - b);
+      let overlapCount = 0;
+      for (const k of cKeys) if (stitchedObs.has(k)) overlapCount++;
+      if (overlapCount > Math.min(3, Math.floor(cKeys.length * 0.15))) continue;
+
+      // Comprobar continuidad espacial con el fotograma más cercano ya unido
+      let minGap = Infinity;
+      let pairA = null, pairB = null;
+      for (const ck of [cKeys[0], cKeys[cKeys.length - 1]]) {
+        for (const wk of curKeys) {
+          const g = Math.abs(ck - wk);
+          if (g < minGap) {
+            minGap = g;
+            pairA = cand.tr.obs.get(ck);
+            pairB = stitchedObs.get(wk);
+          }
+        }
+      }
+      if (!pairA || !pairB || minGap > Math.max(48, maxGap * 3)) continue;
+      const mA = poseMetrics(pairA), mB = poseMetrics(pairB);
+      const dist = Math.hypot(mA.cx - mB.cx, mA.cy - mB.cy);
+      const ov = iouBox(mA.bbox, mB.bbox);
+      if (dist <= 0.30 || ov >= 0.22) {
+        for (const [k, p] of cand.tr.obs.entries()) {
+          if (!stitchedObs.has(k)) stitchedObs.set(k, p);
+        }
+        mergedIds.add(cand.tr.id);
+        stitchedMore = true;
+      }
+    }
+  }
+
+  const remainingTracks = metaTracks.filter((x) => !mergedIds.has(x.tr.id));
+  const second = remainingTracks[0] ? remainingTracks[0].score : 0;
+  const conf = remainingTracks.length > 0 ? Math.min(0.99, 0.55 + Math.max(0, winner.score - second) * 0.9) : 0.98;
+  const isolated = Array.from({ length: nFrames }, (_, i) => stitchedObs.get(i) || null);
+  const finalPersistence = stitchedObs.size / Math.max(nFrames, 1);
 
   return {
     isolated,
     stats: {
-      tracks_found: tracks.length,
+      tracks_found: 1 + remainingTracks.length,
       max_people_in_frame: maxPeople,
-      distractor_people_count: Math.max(0, tracks.length - 1),
-      winner_persistence_pct: Math.round(winner.persistence * 1000) / 10,
+      distractor_people_count: remainingTracks.length,
+      winner_persistence_pct: Math.round(finalPersistence * 1000) / 10,
       winner_area_pct: Math.round(winner.medArea * 1000) / 10,
       isolation_confidence: Math.round(conf * 100) / 100,
     },
@@ -510,11 +569,12 @@ function enforceBoneLengths(poses, boneLengths, reconstructed, tolerance = 0.16)
       const curLen = len2d(p[par], p[ch]);
       if (curLen < 1e-5) continue;
       const visC = p[ch][3] ?? 1;
-      const lo = visC >= 0.80 ? targetLen * 0.62 : targetLen * (1 - tolerance);
-      const hi = visC >= 0.80 ? targetLen * 1.18 : targetLen * (1 + tolerance);
+      // Respetar detecciones de alta confianza frente a cambios de zoom de cámara o perspectiva oblicua
+      const lo = visC >= 0.78 ? targetLen * 0.56 : targetLen * (1 - tolerance);
+      const hi = visC >= 0.78 ? targetLen * 1.32 : targetLen * (1 + tolerance);
       if (curLen < lo || curLen > hi) {
         const clampedLen = curLen < lo ? lo : hi;
-        const blend = visC < 0.65 ? 0.85 : 0.65;
+        const blend = visC < 0.65 ? 0.85 : 0.45;
         const finalLen = curLen * (1 - blend) + clampedLen * blend;
         const ang = segAngle2d(p[par], p[ch]);
         p[ch][0] = p[par][0] + Math.cos(ang) * finalLen;
@@ -1425,7 +1485,7 @@ export const EXERCISES = {
     primary_angle: "hip", secondary_angle: "torso_tilt",
     primary_label_es: "Extensión de cadera", secondary_label_es: "Inclinación de tronco",
     phase_direction: "increasing", start_angle_ideal: 94, peak_angle_ideal: 178,
-    ideal_sec_start: 46, ideal_sec_peak: 90, min_rom: 32,
+    ideal_sec_start: 46, ideal_sec_peak: 90, min_rom: 26,
     description_es: "Evalúa extensión/bloqueo de cadera arriba, descenso controlado, verticalidad de espinillas y control lumbar (válido también para puente de glúteo).",
     muscles: [
       { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 1.0 },
@@ -1574,12 +1634,13 @@ const EXERCISE_PROTOTYPES = {
     wr_above_sh_max: [1.08, 0.30, 2.4], hip_y_norm_r: [0.65, 0.28, 2.3], corr_elbow_sh: [0.82, 0.36, 1.3],
   },
   pushup: {
-    torso_med: [78, 15, 2.6], elbow_r: [72, 26, 1.5], hip_y_norm_r: [0.48, 0.24, 2.0],
+    torso_med: [78, 15, 2.5], elbow_r: [72, 26, 1.6], hip_r: [14, 26, 0.9],
+    knee_med: [168, 22, 2.0], hip_y_norm_r: [0.48, 0.24, 1.9],
     sh_y_norm_r: [0.72, 0.28, 1.6], knee_r: [8, 16, 1.2],
   },
   bench_press: {
-    torso_med: [84, 14, 2.6], elbow_r: [78, 26, 1.5], hip_y_norm_r: [0.04, 0.12, 2.2],
-    sh_y_norm_r: [0.06, 0.14, 1.7], knee_r: [10, 18, 1.0],
+    torso_med: [84, 14, 2.6], elbow_r: [78, 26, 1.6], hip_r: [10, 16, 1.5],
+    hip_y_norm_r: [0.04, 0.12, 2.2], sh_y_norm_r: [0.06, 0.14, 1.7], knee_r: [10, 18, 1.0],
   },
   squat: {
     torso_med: [24, 18, 1.4], knee_r: [82, 24, 2.7], hip_r: [72, 26, 1.8],
@@ -1595,9 +1656,9 @@ const EXERCISE_PROTOTYPES = {
     elbow_r: [8, 16, 2.1], knee_hip_ratio: [0.42, 0.24, 1.8],
   },
   hip_thrust: {
-    torso_med: [64, 18, 1.6], torso_max: [85, 15, 1.6], hip_r: [76, 28, 2.5],
-    knee_r: [14, 18, 1.9], knee_med: [94, 24, 1.9], elbow_r: [10, 16, 2.0],
-    hip_y_norm_r: [0.62, 0.28, 1.8], sh_y_norm_r: [0.08, 0.16, 2.2],
+    torso_med: [62, 20, 1.8], torso_max: [78, 18, 1.5], hip_r: [60, 28, 2.3],
+    knee_r: [16, 18, 1.6], knee_med: [92, 22, 2.5], elbow_r: [18, 26, 1.0],
+    hip_y_norm_r: [0.55, 0.28, 1.5], sh_y_norm_r: [0.14, 0.24, 1.1],
   },
 };
 
@@ -1644,7 +1705,7 @@ export function autoDetectExerciseDetailed(frames) {
     for (const [fkey, [mu, sigma, w]] of Object.entries(proto)) {
       if (fkey === "wr_hv_ratio" && !ft.use_hv) continue;
       if ((fkey === "el_to_wr_ratio" || fkey === "wr_above_hip_min") && !ft.has_arm_rel) continue;
-      if (fkey === "knee_med" && ft.elbow_r < 20) continue;
+      if (fkey === "knee_med" && exId === "cable_row" && ft.elbow_r < 20) continue;
       const z = Math.min(Math.abs(ft[fkey] - mu) / Math.max(sigma, 1e-4), 3.0);
       errSum += w * (z * z);
       wSum += w;
@@ -2004,7 +2065,7 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
   const viewCounts = { frontal: 0, oblicua: 0, lateral: 0 };
   frames.forEach((f) => { viewCounts[f.view_plane] = (viewCounts[f.view_plane] || 0) + 1; });
   const domView = camCtx.view_plane;
-  const allSyms = frames.map((f) => f.symmetry).filter((x) => x !== null);
+  const allSyms = domView === "lateral" ? [] : frames.map((f) => f.symmetry).filter((x) => x !== null);
 
   const avgForm = repsOut.length ? mean(repsOut.map((r) => r.form_score)) : 62;
   const avgDepth = repsOut.length ? mean(repsOut.map((r) => r.depth_pct)) : clamp((Math.abs((spec.phase_direction === "decreasing" ? Math.max(...rawPrimary) - Math.min(...rawPrimary) : Math.max(...rawPrimary) - Math.min(...rawPrimary))) / targetRom) * 100, 0, 118);

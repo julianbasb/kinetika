@@ -375,7 +375,7 @@ def analyze_pose_sequence(
         view_counts[vp] = view_counts.get(vp, 0) + 1
     dominant_view = max(view_counts, key=view_counts.get)
 
-    all_syms = [f["symmetry"] for f in frames if f["symmetry"] is not None]
+    all_syms = [] if cam_ctx["view_plane"] == "lateral" else [f["symmetry"] for f in frames if f["symmetry"] is not None]
     avg_symmetry = round(float(np.mean(all_syms)), 1) if all_syms else None
 
     if reps_out:

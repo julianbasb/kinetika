@@ -619,5 +619,40 @@ def test_oblique_view_3d_torso_tilt_and_pitch():
     assert pt_f == 0.0, pt_f
 
 
+def test_subject_tracker_dedup_and_tracklet_stitching():
+    from kinetika.subject_tracker import select_primary_subject
+
+    ht = generate_demo_report("hip_thrust", faulty=False, reps=2, fps=20.0)
+    main_poses = [np.array(f["landmarks"], dtype=np.float64) for f in ht["frames"]]
+    n = len(main_poses)
+
+    candidates = []
+    for i, p in enumerate(main_poses):
+        # Persona pequeña fija en el fondo arriba-derecha (área > 0.012)
+        bg = p.copy()
+        bg[:, 0] = bg[:, 0] * 0.36 + 0.62
+        bg[:, 1] = bg[:, 1] * 0.42 + 0.04
+        frame_cands = [bg]
+        # Simular una breve oclusión de 22 frames (> max_gap=18) en mitad del vídeo
+        if not (n // 2 - 11 <= i < n // 2 + 11):
+            frame_cands.append(p)
+            # En algunos frames añadir una caja duplicada casi solapada (como queries secundarias)
+            if i % 15 == 0:
+                dup = p.copy()
+                dup[:, 0] += 0.015
+                dup[:, 3] *= 0.7
+                frame_cands.append(dup)
+        candidates.append(frame_cands)
+
+    isolated, stats = select_primary_subject(candidates)
+    # Debe unir ambos fragmentos del sujeto principal tras la oclusión y descartar fondo y duplicados
+    expected_present = n - 22
+    actual_present = sum(1 for x in isolated if x is not None)
+    assert actual_present == expected_present, (actual_present, expected_present, stats)
+    assert stats["distractor_people_count"] == 1
+    assert stats["winner_persistence_pct"] >= round((expected_present / n) * 100.0, 1) - 0.2
+
+
+
 
 
