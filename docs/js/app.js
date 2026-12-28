@@ -2,8 +2,8 @@ import {
   LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother, EXERCISES, EXERCISE_GROUPS,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary, estimateRollFromImageDataList,
-} from "./engine.js?v=9";
-import { getYoloPoseDetector, getTopDownVitPoseDetector } from "./pose_yolo.js?v=9";
+} from "./engine.js?v=10";
+import { getYoloPoseDetector, getTopDownVitPoseDetector, detectDeviceCapabilities } from "./pose_yolo.js?v=10";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -820,8 +820,13 @@ async function processVideoInBrowser(file) {
 
   const inferCanvas = document.createElement("canvas");
   const inferCtx = inferCanvas.getContext("2d", { willReadFrequently: false });
+  let wakeLock = null;
 
   try {
+    // Mantener la pantalla encendida en móvil para evitar que el sistema frene CPU/GPU a mitad del análisis
+    if (navigator.wakeLock?.request) {
+      try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+    }
     await ensureVideoReady(probe);
     const dur = probe.duration;
     if (!dur || !Number.isFinite(dur) || dur < 0.3) throw new Error("Duración del vídeo inválida o demasiado corta.");
@@ -883,16 +888,28 @@ async function processVideoInBrowser(file) {
       activeEngineLabel = `MediaPipe ${modelKey} · ${landmarker._kinetikaDelegate}`;
     }
 
-    // Escalar inferencia a máx 720px para mejorar detección de extremidades parcialmente ocultas
+    // Ajustar resolución de inferencia: 640px basta para YOLO solo (ahorra RAM/copia en móvil); 720px para recortes ViTPose
     const srcW = probe.videoWidth || 720;
     const srcH = probe.videoHeight || 405;
-    const scale = Math.min(1, 720 / Math.max(srcW, srcH));
+    const maxInferDim = yoloDetector?.isTopDown ? 720 : 640;
+    const scale = Math.min(1, maxInferDim / Math.max(srcW, srcH));
     inferCanvas.width = Math.max(2, Math.round(srcW * scale));
     inferCanvas.height = Math.max(2, Math.round(srcH * scale));
 
-    // Ajustar FPS de muestreo: en CPU WASM usar 8–10 FPS para mantener el análisis ágil
-    const isSlowCpuYolo = Boolean(yoloDetector && !yoloDetector.isGpu);
-    const sampleFps = isSlowCpuYolo ? (dur > 18 ? 8 : 10) : (dur > 25 ? 12 : 15);
+    // FPS adaptativo según aceleración real o preferencia explícita del usuario
+    const fpsChoice = $("fps-select")?.value || "auto";
+    const isGpuRun = Boolean(yoloDetector?.isGpu || (!yoloDetector && landmarker?._kinetikaDelegate === "GPU"));
+    const threads = yoloDetector?.threads || 1;
+    let sampleFps;
+    if (fpsChoice !== "auto" && Number.isFinite(Number(fpsChoice))) {
+      sampleFps = Number(fpsChoice);
+    } else if (isGpuRun) {
+      sampleFps = dur > 25 ? 12 : 15;
+    } else if (threads >= 2) {
+      sampleFps = dur > 22 ? 10 : 12;
+    } else {
+      sampleFps = dur > 18 ? 8 : 10;
+    }
     const maxDur = Math.min(dur, 45);
     const totalSteps = Math.max(1, Math.floor(maxDur * sampleFps));
     const aspect = srcW / Math.max(srcH, 1);
@@ -915,8 +932,9 @@ async function processVideoInBrowser(file) {
     const allTs = [];
 
     $("loading-title").textContent = `Analizando «${file.name}»...`;
-    $("loading-sub").textContent = `0/${totalSteps} fotogramas · ${activeEngineLabel}`;
+    $("loading-sub").textContent = `0/${totalSteps} fotogramas (${sampleFps} FPS) · ${activeEngineLabel}`;
     await yieldUI();
+    const loopStartMs = performance.now();
 
     for (let i = 0; i < totalSteps; i++) {
       if (state.cancelProc) throw new Error("Análisis cancelado.");
@@ -976,8 +994,11 @@ async function processVideoInBrowser(file) {
       allTs.push(t);
 
       const pct = Math.min(99, 6 + Math.round(((i + 1) / totalSteps) * 93));
+      const elapsedMs = performance.now() - loopStartMs;
+      const msPerF = elapsedMs / (i + 1);
+      const etaS = Math.max(0, Math.round(((totalSteps - (i + 1)) * msPerF) / 1000));
       $("loading-bar").style.width = `${pct}%`;
-      $("loading-sub").textContent = `${i + 1}/${totalSteps} fotogramas · ${cands.length} persona(s) · ${activeEngineLabel}`;
+      $("loading-sub").textContent = `${i + 1}/${totalSteps} f (${sampleFps} FPS) · ${Math.round(msPerF)} ms/f · ETA ${etaS}s · ${activeEngineLabel}`;
       if (i % 2 === 0 || i === totalSteps - 1) await yieldUI();
     }
 
@@ -1058,6 +1079,9 @@ async function processVideoInBrowser(file) {
     if (err.message !== "Análisis cancelado.") showToast(`Error: ${err.message}`, 7000);
     if (!state.hasVideo) URL.revokeObjectURL(objUrl);
   } finally {
+    if (wakeLock) {
+      try { await wakeLock.release(); } catch {}
+    }
     probe.removeAttribute("src");
     probe.remove();
     $("loading-overlay").hidden = true;
@@ -1215,6 +1239,14 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("resize", resizeCanvases);
 populateExerciseSelect();
+detectDeviceCapabilities().then((caps) => {
+  const pill = $("hw-caps-pill");
+  if (!pill) return;
+  pill.textContent = caps.summary;
+  pill.classList.toggle("hw-gpu", caps.webgpu);
+  pill.classList.toggle("hw-mt", !caps.webgpu && caps.recommendedThreads > 1);
+  pill.title = `Núcleos: ${caps.cores} · WebGPU: ${caps.webgpu ? (caps.webgpuFp16 ? "Sí (FP16)" : "Sí") : "No"} · Aislado (SharedArrayBuffer): ${caps.isolated ? "Sí" : "No"} · Hilos WASM: ${caps.recommendedThreads} · SIMD: ${caps.wasmSimd ? "Sí" : "No"} · WebNN: ${caps.webnn ? "Presente" : "No"}`;
+}).catch(() => {});
 resizeCanvases();
 loadDemo("squat", "ideal");
 requestAnimationFrame(tick);

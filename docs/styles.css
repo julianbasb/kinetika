@@ -1054,6 +1054,31 @@ body {
   color: var(--text-dim);
 }
 
+.hw-caps-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 5px 10px;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.hw-caps-pill.hw-gpu {
+  color: #4ade80;
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.10);
+}
+
+.hw-caps-pill.hw-mt {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.10);
+}
+
 @media (max-width: 1060px) {
   .workspace {
     grid-template-columns: 1fr;

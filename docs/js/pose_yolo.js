@@ -2,11 +2,11 @@
 // Detección multi-persona en una sola pasada (sin recorte ROI que pierda piernas en ejercicios
 // horizontales/reclinados como hip thrust, press de banca o flexiones).
 
-import { LM } from "./engine.js?v=9";
+import { LM } from "./engine.js?v=10";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.all.min.mjs";
 const ORT_WASM_PATHS = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";
-const CACHE_NAME = "kinetika-onnx-models-v1";
+const CACHE_NAME = "kinetika-onnx-models-v2";
 
 export const YOLO_MODEL_URLS = {
   yolo26n: "https://huggingface.co/onnx-community/yolo26n-pose-ONNX/resolve/main/onnx/model.onnx",
@@ -19,16 +19,31 @@ export const VITPOSE_MODEL_URLS = {
     url: "https://huggingface.co/onnx-community/vitpose-plus-small-ONNX/resolve/main/onnx/model_fp16.onnx",
     label: "ViTPose+ S",
     sizeMb: 66.6,
+    epPrefer: "webgpu",
+  },
+  vitpose_s_q4f16: {
+    url: "https://huggingface.co/onnx-community/vitpose-plus-small-ONNX/resolve/main/onnx/model_q4f16.onnx",
+    label: "ViTPose+ S Q4F16",
+    sizeMb: 23.4,
+    epPrefer: "webgpu",
+  },
+  vitpose_s_q4: {
+    url: "https://huggingface.co/onnx-community/vitpose-plus-small-ONNX/resolve/main/onnx/model_q4.onnx",
+    label: "ViTPose+ S Q4",
+    sizeMb: 31.4,
+    epPrefer: "wasm",
   },
   vitpose_b_q4: {
     url: "https://huggingface.co/onnx-community/vitpose-base-simple/resolve/main/onnx/model_q4f16.onnx",
     label: "ViTPose Base Q4",
     sizeMb: 50.0,
+    epPrefer: "webgpu",
   },
   vitpose_b_fp16: {
     url: "https://huggingface.co/onnx-community/vitpose-base-simple/resolve/main/onnx/model_fp16.onnx",
     label: "ViTPose Base FP16",
     sizeMb: 172.1,
+    epPrefer: "webgpu",
   },
 };
 
@@ -38,38 +53,102 @@ const VIT_H = 256;
 const IMAGENET_MEAN = [0.485, 0.456, 0.406];
 const IMAGENET_STD = [0.229, 0.224, 0.225];
 
+// Tiny 12-byte WASM module validating v128 SIMD support
+const WASM_SIMD_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]);
+
 let ortPromise = null;
-let webgpuSupportPromise = null;
+let capsPromise = null;
 const sessionCache = {};
+
+export function isIosWebKit() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+export function isMobileDevice() {
+  if (typeof navigator === "undefined") return false;
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent || "");
+}
+
+export async function detectDeviceCapabilities() {
+  if (!capsPromise) {
+    capsPromise = (async () => {
+      const ios = isIosWebKit();
+      const mobile = isMobileDevice();
+      const cores = typeof navigator !== "undefined" ? (navigator.hardwareConcurrency || 2) : 2;
+      const isolated = Boolean(typeof globalThis !== "undefined" && globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined");
+      let wasmSimd = false;
+      try {
+        wasmSimd = typeof WebAssembly !== "undefined" && WebAssembly.validate(WASM_SIMD_PROBE);
+      } catch {
+        wasmSimd = false;
+      }
+
+      let webgpu = false;
+      let webgpuFp16 = false;
+      try {
+        if (typeof navigator !== "undefined" && navigator.gpu) {
+          const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+          if (adapter) {
+            webgpu = true;
+            webgpuFp16 = Boolean(adapter.features && adapter.features.has("shader-f16"));
+          }
+        }
+      } catch {
+        webgpu = false;
+      }
+
+      // En arquitecturas big.LITTLE (móviles de 8 núcleos), limitar a 4 hilos evita contención en los núcleos lentos.
+      // En iOS/Safari se fija 1 hilo para evitar bloqueos conocidos de Emscripten pthread en ORT.
+      const recommendedThreads = (!isolated || ios) ? 1 : Math.max(1, Math.min(4, Math.floor(cores)));
+      const webnn = Boolean(typeof navigator !== "undefined" && navigator.ml);
+
+      let summary = "";
+      if (webgpu) {
+        summary = `WebGPU${webgpuFp16 ? " · FP16" : ""}${mobile ? " · Móvil" : ""}`;
+      } else if (recommendedThreads > 1) {
+        summary = `WASM · ${recommendedThreads} hilos${wasmSimd ? " · SIMD" : ""}`;
+      } else {
+        summary = `WASM · 1 hilo${wasmSimd ? " · SIMD" : ""}${ios ? " (iOS)" : ""}`;
+      }
+
+      return {
+        ios,
+        mobile,
+        cores,
+        isolated,
+        wasmSimd,
+        webgpu,
+        webgpuFp16,
+        webnn,
+        recommendedThreads,
+        summary,
+      };
+    })();
+  }
+  return capsPromise;
+}
 
 async function getOrt() {
   if (!ortPromise) {
-    ortPromise = import(ORT_CDN).then((mod) => {
+    ortPromise = (async () => {
+      const caps = await detectDeviceCapabilities();
+      const mod = await import(ORT_CDN);
       const ort = mod.default || mod;
       ort.env.wasm.wasmPaths = ORT_WASM_PATHS;
-      // GitHub Pages no expone cabeceras COOP/COEP -> evitar fallo de SharedArrayBuffer
-      if (typeof SharedArrayBuffer === "undefined" || !self.crossOriginIsolated) {
-        ort.env.wasm.numThreads = 1;
-      }
+      ort.env.wasm.simd = caps.wasmSimd;
+      ort.env.wasm.numThreads = caps.recommendedThreads;
+      ort.env.wasm.proxy = false;
       return ort;
-    });
+    })();
   }
   return ortPromise;
 }
 
 export async function hasWebGPU() {
-  if (!webgpuSupportPromise) {
-    webgpuSupportPromise = (async () => {
-      try {
-        if (typeof navigator === "undefined" || !navigator.gpu) return false;
-        const adapter = await navigator.gpu.requestAdapter();
-        return Boolean(adapter);
-      } catch {
-        return false;
-      }
-    })();
-  }
-  return webgpuSupportPromise;
+  const caps = await detectDeviceCapabilities();
+  return caps.webgpu;
 }
 
 async function fetchModelBytes(url, onProgress) {
@@ -127,15 +206,16 @@ async function fetchModelBytes(url, onProgress) {
 }
 
 export async function getYoloPoseDetector(requestedKey = "yolo_auto", onProgress = null) {
-  const gpuOk = await hasWebGPU();
+  const caps = await detectDeviceCapabilities();
+  const gpuOk = caps.webgpu;
   let modelKey = requestedKey;
   if (requestedKey === "yolo_auto") {
-    // WebGPU -> YOLO26m (máxima precisión ~47 ms/f); CPU WASM -> YOLO26n (rápido ~230 ms/f)
+    // WebGPU -> YOLO26m; CPU WASM -> YOLO26n (con 4 hilos baja de 318 a ~101 ms/f)
     modelKey = gpuOk ? "yolo26m" : "yolo26n";
   }
   if (!YOLO_MODEL_URLS[modelKey]) modelKey = "yolo26s";
 
-  const cacheKey = `${modelKey}:${gpuOk ? "webgpu" : "wasm"}`;
+  const cacheKey = `${modelKey}:${gpuOk ? "webgpu" : `wasm-${caps.recommendedThreads}`}`;
   if (sessionCache[cacheKey]) return sessionCache[cacheKey];
 
   const ort = await getOrt();
@@ -148,8 +228,13 @@ export async function getYoloPoseDetector(requestedKey = "yolo_auto", onProgress
   let lastErr = null;
   for (const ep of providers) {
     try {
-      if (onProgress) onProgress(`Inicializando ${modelKey.toUpperCase()} (${ep.toUpperCase()})...`);
-      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
+      if (onProgress) onProgress(`Inicializando ${modelKey.toUpperCase()} (${ep.toUpperCase()}${ep === "wasm" ? ` ${caps.recommendedThreads}H` : ""})...`);
+      session = await ort.InferenceSession.create(bytes, {
+        executionProviders: [ep],
+        graphOptimizationLevel: "all",
+        enableCpuMemArena: true,
+        enableMemPattern: true,
+      });
       usedEp = ep;
       break;
     } catch (err) {
@@ -167,11 +252,15 @@ export async function getYoloPoseDetector(requestedKey = "yolo_auto", onProgress
   const inputBuf = new Float32Array(3 * INPUT_SIZE * INPUT_SIZE);
   const inName = session.inputNames[0];
   const outName = session.outputNames[0];
+  const epLabel = usedEp === "webgpu"
+    ? "WEBGPU"
+    : `WASM ${caps.recommendedThreads}H${caps.wasmSimd ? " · SIMD" : ""}`;
 
   const detector = {
     modelKey,
-    delegate: usedEp.toUpperCase(),
+    delegate: epLabel,
     isGpu: usedEp === "webgpu",
+    threads: usedEp === "webgpu" ? 1 : caps.recommendedThreads,
     async detect(sourceCanvas, confThresh = 0.22) {
       const sw = sourceCanvas.width || INPUT_SIZE;
       const sh = sourceCanvas.height || INPUT_SIZE;
@@ -246,18 +335,27 @@ export async function getYoloPoseDetector(requestedKey = "yolo_auto", onProgress
 }
 
 export async function getTopDownVitPoseDetector(requestedKey = "vitpose_auto", onProgress = null) {
-  const gpuOk = await hasWebGPU();
-  // Sin WebGPU usar YOLO26n directo (WASM rápido) en lugar de bloquear móvil con ViT en CPU
-  if (!gpuOk && requestedKey === "vitpose_auto") {
-    return getYoloPoseDetector("yolo26n", onProgress);
-  }
+  const caps = await detectDeviceCapabilities();
+  const gpuOk = caps.webgpu;
 
   let vitKey = requestedKey;
-  if (requestedKey === "vitpose_auto") vitKey = "vitpose_s";
+  if (requestedKey === "vitpose_auto") {
+    if (gpuOk && caps.webgpuFp16) {
+      // Móvil con WebGPU -> Q4F16 (23.4 MB, 35 ms/f, ~1.8° error cadera); Escritorio -> FP16 (66.6 MB, 95.2% PCK)
+      vitKey = caps.mobile ? "vitpose_s_q4f16" : "vitpose_s";
+    } else if (caps.recommendedThreads >= 2) {
+      // Sin WebGPU pero con WASM multi-hilo (Android Chrome/Edge/Firefox): Q4 (31.4 MB, ~296 ms/f, ~1.7° error cadera!)
+      vitKey = "vitpose_s_q4";
+    } else {
+      // Mono-hilo (p.ej. iOS sin WebGPU): YOLO26n directo para no bloquear el teléfono
+      return getYoloPoseDetector("yolo26n", onProgress);
+    }
+  }
   if (!VITPOSE_MODEL_URLS[vitKey]) vitKey = "vitpose_s";
   const spec = VITPOSE_MODEL_URLS[vitKey];
+  const useGpuForVit = gpuOk && spec.epPrefer === "webgpu";
 
-  const cacheKey = `topdown:${vitKey}:${gpuOk ? "webgpu" : "wasm"}`;
+  const cacheKey = `topdown:${vitKey}:${useGpuForVit ? "webgpu" : `wasm-${caps.recommendedThreads}`}`;
   if (sessionCache[cacheKey]) return sessionCache[cacheKey];
 
   // Etapa 1: detector rápido de cajas de persona (YOLO26n, 12.1 MB)
@@ -271,14 +369,19 @@ export async function getTopDownVitPoseDetector(requestedKey = "vitpose_auto", o
     if (onProgress) onProgress(`[2/2 ${spec.label}] ${msg}`);
   });
 
-  const providers = gpuOk ? ["webgpu", "wasm"] : ["wasm"];
+  const providers = useGpuForVit ? ["webgpu", "wasm"] : ["wasm"];
   let session = null;
   let usedEp = "wasm";
   let lastErr = null;
   for (const ep of providers) {
     try {
-      if (onProgress) onProgress(`Inicializando ${spec.label} (${ep.toUpperCase()})...`);
-      session = await ort.InferenceSession.create(bytes, { executionProviders: [ep] });
+      if (onProgress) onProgress(`Inicializando ${spec.label} (${ep.toUpperCase()}${ep === "wasm" ? ` ${caps.recommendedThreads}H` : ""})...`);
+      session = await ort.InferenceSession.create(bytes, {
+        executionProviders: [ep],
+        graphOptimizationLevel: "all",
+        enableCpuMemArena: true,
+        enableMemPattern: true,
+      });
       usedEp = ep;
       break;
     } catch (err) {
@@ -386,11 +489,17 @@ export async function getTopDownVitPoseDetector(requestedKey = "vitpose_auto", o
     };
   }
 
+  const vitEpLabel = usedEp === "webgpu"
+    ? `WEBGPU${caps.webgpuFp16 ? " FP16" : ""}`
+    : `WASM ${caps.recommendedThreads}H${caps.wasmSimd ? " · SIMD" : ""}`;
+
   const detector = {
     modelKey: vitKey,
-    delegate: usedEp.toUpperCase(),
+    delegate: vitEpLabel,
     label: `YOLO26N + ${spec.label.toUpperCase()}`,
     isGpu: usedEp === "webgpu",
+    threads: usedEp === "webgpu" ? 1 : caps.recommendedThreads,
+    isTopDown: true,
     resetTracking() {
       prevBox = null;
     },

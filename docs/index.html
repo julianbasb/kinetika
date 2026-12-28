@@ -9,7 +9,34 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <link rel="stylesheet" href="styles.css?v=10" />
+  <script>
+    // Activar Cross-Origin Isolation en GitHub Pages para desbloquear WASM multi-hilo (Chrome/Android/Edge/Firefox).
+    // Se omite en iOS/WebKit para evitar bloqueos conocidos de workers multi-hilo en ORT.
+    (function () {
+      var ua = navigator.userAgent || "";
+      var isIos = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+      if (isIos || window.crossOriginIsolated || !("serviceWorker" in navigator) || !window.isSecureContext) return;
+      navigator.serviceWorker.register("./coi-serviceworker.js").then(function (reg) {
+        function maybeReload() {
+          if (window.crossOriginIsolated || sessionStorage.getItem("kinetika-coi-reloaded")) return;
+          sessionStorage.setItem("kinetika-coi-reloaded", "1");
+          window.location.reload();
+        }
+        if (reg.active && !navigator.serviceWorker.controller) {
+          maybeReload();
+        } else {
+          reg.addEventListener("updatefound", function () {
+            var sw = reg.installing;
+            if (!sw) return;
+            sw.addEventListener("statechange", function () {
+              if (sw.state === "activated") maybeReload();
+            });
+          });
+        }
+      }).catch(function () {});
+    })();
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -32,20 +59,35 @@
         </select>
       </label>
 
-      <label class="select-group" for="model-select" title="ViTPose+ S refina la pose sobre la persona detectada por YOLO26n para máxima precisión en cadera y rodillas (WebGPU). En dispositivos sin WebGPU usa YOLO26n automáticamente.">
+      <label class="select-group" for="model-select" title="Auto elige lo mejor según tu dispositivo: ViTPose+ S FP16 en PC WebGPU, Q4F16 (23 MB) en móvil WebGPU, ViTPose+ S Q4 (31 MB) en WASM multi-hilo y YOLO26n en mono-hilo (iOS).">
         <span>Modelo pose</span>
         <select id="model-select">
-          <option value="vitpose_auto" selected>ViTPose+ S (Máx. precisión · Rec.)</option>
+          <option value="vitpose_auto" selected>Auto óptimo (PC/Móvil · Rec.)</option>
+          <option value="vitpose_s">ViTPose+ S FP16 (67 MB · GPU)</option>
+          <option value="vitpose_s_q4f16">ViTPose+ S Q4F16 (23 MB · Móvil GPU)</option>
+          <option value="vitpose_s_q4">ViTPose+ S Q4 (31 MB · Móvil CPU)</option>
           <option value="vitpose_b_fp16">ViTPose Base FP16 (172 MB · GPU)</option>
           <option value="vitpose_b_q4">ViTPose Base Q4 (50 MB · Ligero)</option>
-          <option value="yolo26m">YOLO26m Pose (Rápido · 1 etapa)</option>
+          <option value="yolo26m">YOLO26m Pose (1 etapa)</option>
           <option value="yolo26s">YOLO26s Pose (Equilibrado)</option>
-          <option value="yolo26n">YOLO26n Pose (Rápido / móvil)</option>
+          <option value="yolo26n">YOLO26n Pose (Ultra rápido)</option>
           <option value="heavy">MediaPipe Heavy (3D)</option>
           <option value="full">MediaPipe Full (3D)</option>
           <option value="lite">MediaPipe Lite (rápido)</option>
         </select>
       </label>
+
+      <label class="select-group" for="fps-select" title="Frecuencia de muestreo de fotogramas. En Auto se adapta a GPU o hilos CPU; elige 15 FPS para igualar PC y móvil.">
+        <span>FPS</span>
+        <select id="fps-select">
+          <option value="auto" selected>Auto</option>
+          <option value="15">15 (Máx.)</option>
+          <option value="12">12</option>
+          <option value="10">10</option>
+        </select>
+      </label>
+
+      <span id="hw-caps-pill" class="hw-caps-pill" title="Capacidades de aceleración detectadas en este navegador">Detectando HW...</span>
 
       <button id="btn-upload-trigger" class="btn btn-primary" type="button">
         Subir vídeo
@@ -301,6 +343,6 @@
   </main>
 
   <div id="toast" class="toast" hidden></div>
-  <script type="module" src="js/app.js?v=9"></script>
+  <script type="module" src="js/app.js?v=10"></script>
 </body>
 </html>
