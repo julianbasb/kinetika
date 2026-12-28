@@ -168,9 +168,16 @@ def estimate_proximity_to_failure(
         # Velocidad lineal normalizada por largo de tronco (invariante al zoom de cámara)
         torso_l = max(float(np.median([f["angles"]["torso_len"] for f in seg_frames])), 0.08)
         if len(seg_frames) >= 2:
-            if spec.id in ("squat", "deadlift", "lunge", "pullup", "hip_thrust"):
+            vt = getattr(spec, "vel_track", "wrist_y")
+            if vt == "hip_y":
                 lin_disp = abs(float(seg_frames[-1]["angles"]["mid_hip_y"]) - float(seg_frames[0]["angles"]["mid_hip_y"])) / torso_l
-            elif spec.id == "cable_row":
+            elif vt == "sh_y":
+                lin_disp = abs(float(seg_frames[-1]["angles"]["mid_sh_y"]) - float(seg_frames[0]["angles"]["mid_sh_y"])) / torso_l
+            elif vt == "knee_y":
+                lin_disp = abs(float(seg_frames[-1]["angles"].get("knee_y", 0.5)) - float(seg_frames[0]["angles"].get("knee_y", 0.5))) / torso_l
+            elif vt == "ankle_y":
+                lin_disp = abs(float(seg_frames[-1]["angles"].get("ankle_y", 0.8)) - float(seg_frames[0]["angles"].get("ankle_y", 0.8))) / torso_l
+            elif vt == "wrist_xy":
                 dx = float(seg_frames[-1]["angles"]["wrist_x"]) - float(seg_frames[0]["angles"]["wrist_x"])
                 dy = float(seg_frames[-1]["angles"]["wrist_y"]) - float(seg_frames[0]["angles"]["wrist_y"])
                 lin_disp = float(np.hypot(dx, dy)) / torso_l

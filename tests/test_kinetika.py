@@ -653,6 +653,43 @@ def test_subject_tracker_dedup_and_tracklet_stitching():
     assert stats["winner_persistence_pct"] >= round((expected_present / n) * 100.0, 1) - 0.2
 
 
+def test_vivagym_catalog_and_new_exercises():
+    from kinetika.exercises import EXERCISE_GROUPS, get_exercise_catalog
+
+    valid_muscles = {
+        "quads", "glutes", "hamstrings", "calves", "core", "lower_back",
+        "upper_back", "lats", "chest", "front_delt", "side_delt", "rear_delt",
+        "biceps", "triceps", "forearms", "traps",
+    }
+    catalog = get_exercise_catalog()
+    assert len(catalog) == 65
+    assert len(EXERCISE_GROUPS) == 8
+    groups_seen = {item["group_es"] for item in catalog}
+    assert groups_seen == set(EXERCISE_GROUPS)
+
+    for item in catalog:
+        assert item["overlay_mode"] in ("upper", "lower", "ankle")
+        assert len(item["muscles"]) >= 1
+        for m in item["muscles"]:
+            assert m["muscle_id"] in valid_muscles, (item["id"], m["muscle_id"])
+
+    # Verificar análisis con ejercicios nuevos (prensa, press inclinado, extensión cuádriceps, gemelos, tríceps y plancha)
+    sq = generate_demo_report("squat", faulty=False, reps=2, fps=20.0)
+    poses = [np.array(f["landmarks"], dtype=np.float64) for f in sq["frames"]]
+    ts = [f["t"] for f in sq["frames"]]
+    for ex_id in ("incline_db_press", "leg_press", "leg_extension", "calf_raise_standing", "tricep_pushdown", "hip_abduction", "plank"):
+        rep = analyze_pose_sequence(poses, ts, fps=20.0, exercise_id=ex_id)
+        assert rep["exercise"]["id"] == ex_id
+        assert rep["exercise"]["group_es"] in EXERCISE_GROUPS
+        assert rep["exercise"]["overlay_mode"] in ("upper", "lower", "ankle")
+        assert len(rep["curves"]["ideal_primary"]) == 51
+        if ex_id == "plank":
+            assert rep["exercise"]["isometric"] is True
+            assert rep["summary"]["total_reps"] == 0
+            assert 25.0 <= rep["summary"]["form_score"] <= 100.0
+
+
+
 
 
 

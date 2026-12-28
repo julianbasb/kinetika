@@ -1,5 +1,12 @@
 // Kinétika Client-Side Biomechanics Engine (100% navegador, sin servidor)
-// Port fiel del pipeline Python: One-Euro, aislamiento multi-persona, 10 ejercicios, auto-detección y RIR.
+// Port fiel del pipeline Python: One-Euro, aislamiento multi-persona, 65 ejercicios (VivaGym), auto-detección y RIR.
+import {
+  EXERCISES,
+  EXERCISE_GROUPS,
+  EXERCISE_PROTOTYPES,
+  getExerciseCatalogList,
+} from "./exercises_catalog.js?v=9";
+export { EXERCISES, EXERCISE_GROUPS, getExerciseCatalogList };
 
 export const LM = {
   NOSE: 0,
@@ -1158,6 +1165,7 @@ export function computeFrameAngles(pose, worldPose = null, aspect = 1.0, rollDeg
     elbow_l: elbowL, elbow_r: elbowR, elbow: avgLR(elbowL, elbowR),
     shoulder_l: shoulderL, shoulder_r: shoulderR, shoulder: avgLR(shoulderL, shoulderR),
     ankle_l: angleDeg(lk, la, lf), ankle_r: angleDeg(rk, ra, rf),
+    ankle: avgLR(angleDeg(lk, la, lf), angleDeg(rk, ra, rf)),
     plank: avgLR(plankL, plankR),
     torso_tilt: torsoTilt,
     forearm_tilt: avgLR(smartVertical(LM.LEFT_ELBOW, LM.LEFT_WRIST), smartVertical(LM.RIGHT_ELBOW, LM.RIGHT_WRIST)),
@@ -1169,6 +1177,8 @@ export function computeFrameAngles(pose, worldPose = null, aspect = 1.0, rollDeg
     mid_sh_x: midSh[0], mid_sh_y: midSh[1],
     wrist_y: avgLR(lw[1], rw[1]),
     wrist_x: avgLR(lw[0], rw[0]),
+    knee_y: avgLR(lk[1], rk[1]),
+    ankle_y: avgLR(la[1], ra[1]),
     torso_len: torsoLen,
     wrist_above_shoulder: avgLR(ls[1] - lw[1], rs[1] - rw[1]) / torsoLen,
     wrist_above_hip: avgLR(lh[1] - lw[1], rh[1] - rw[1]) / torsoLen,
@@ -1193,338 +1203,13 @@ export function computeFrameAngles(pose, worldPose = null, aspect = 1.0, rollDeg
   };
 }
 
-// ---------- Biblioteca de 10 ejercicios ----------
+// Catálogo completo de 65 ejercicios importado desde ./exercises_catalog.js
 function smoothBell(p) {
   p = clamp(p, 0, 1);
   if (p < 0.48) return 0.5 * (1 - Math.cos(Math.PI * (p / 0.48)));
   if (p <= 0.56) return 1;
   return 0.5 * (1 + Math.cos(Math.PI * ((p - 0.56) / 0.44)));
 }
-
-export const EXERCISES = {
-  squat: {
-    id: "squat", name_es: "Sentadilla", category: "Pierna / Compuesto",
-    primary_angle: "knee", secondary_angle: "torso_tilt",
-    primary_label_es: "Ángulo de rodilla", secondary_label_es: "Inclinación de tronco",
-    phase_direction: "decreasing", start_angle_ideal: 172, peak_angle_ideal: 86,
-    ideal_sec_start: 8, ideal_sec_peak: 32, min_rom: 32,
-    description_es: "Evalúa profundidad (paralela), alineación de rodillas, inclinación del tronco y ritmo.",
-    muscles: [
-      { muscle_id: "quads", name_es: "Cuádriceps", role: "primary", w: 1.0 },
-      { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 0.9 },
-      { muscle_id: "hamstrings", name_es: "Isquiotibiales", role: "secondary", w: 0.55 },
-      { muscle_id: "core", name_es: "Core / Abdomen", role: "stabilizer", w: 0.5 },
-      { muscle_id: "lower_back", name_es: "Erectores espinales", role: "stabilizer", w: 0.45 },
-      { muscle_id: "calves", name_es: "Gemelos", role: "secondary", w: 0.35 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const minK = r.peak_angle;
-      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
-      const peakF = frames[r.peak_local_idx];
-      if (minK > 110) f.push({ code: "squat_shallow", title_es: "Profundidad insuficiente", detail_es: `La rodilla solo cerró hasta ${Math.round(minK)}° (objetivo ≤ 95°).`, cue_es: "Baja más la cadera manteniendo el pecho alto hasta romper la paralela.", severity: "error", penalty: 24, body_groups: ["muslo", "pantorrilla"] });
-      else if (minK > 98 && peakF.angles.hip_depth_norm < -0.08) f.push({ code: "squat_borderline", title_es: "Cerca de la paralela", detail_es: `Rodilla en ${Math.round(minK)}°; faltan pocos centímetros.`, cue_es: "Abre ligeramente las puntas o trabaja movilidad de tobillo.", severity: "warning", penalty: 10, body_groups: ["muslo"] });
-      if (maxT > 48) f.push({ code: "squat_torso_lean", title_es: "Excesiva inclinación del tronco", detail_es: `El torso se inclinó hasta ${Math.round(maxT)}° (límite ~42°).`, cue_es: "Activa el core y lidera la subida con el pecho.", severity: "error", penalty: 20, body_groups: ["tronco"], comp: { lower_back: 0.45 } });
-      else if (maxT > 40) f.push({ code: "squat_torso_warn", title_es: "Torso ligeramente adelantado", detail_es: `Inclinación máxima: ${Math.round(maxT)}°.`, cue_es: "Mantén la mirada neutra y abdomen firme.", severity: "warning", penalty: 8, body_groups: ["tronco"], comp: { lower_back: 0.22 } });
-      if (peakF.view_plane === "frontal") {
-        const mr = Math.min(...frames.map((x) => x.angles.knee_to_ankle_ratio));
-        if (mr < 0.78) f.push({ code: "squat_valgus", title_es: "Valgo de rodilla", detail_es: `Anchura entre rodillas bajó al ${Math.round(mr * 100)}% de los tobillos.`, cue_es: "Empuja activamente las rodillas hacia fuera.", severity: "error", penalty: 20, body_groups: ["muslo", "pantorrilla"], comp: { glutes: -0.2 } });
-      }
-      if (r.eccentric_s < 0.85) f.push({ code: "squat_fast_drop", title_es: "Descenso demasiado rápido", detail_es: `Bajada de ${r.eccentric_s}s; controla entre 1.5–3s.`, cue_es: "Baja más controlado para proteger las rodillas.", severity: "warning", penalty: 8, body_groups: [] });
-      const asc = frames.slice(r.peak_local_idx);
-      if (asc.length >= 5) {
-        const earlyEnd = Math.max(2, Math.floor(asc.length * 0.42));
-        const torsoBot = asc[0].angles.torso_tilt;
-        const torsoEarlyMax = Math.max(...asc.slice(0, earlyEnd).map((x) => x.angles.torso_tilt));
-        if (torsoEarlyMax - torsoBot >= 9.5) {
-          f.push({ code: "squat_hips_rise_early", title_es: "La cadera sube antes que los hombros", detail_es: `Al iniciar la subida, el tronco se inclinó ${Math.round(torsoEarlyMax - torsoBot)}° extra antes de extenderse.`, cue_es: "Empuja el suelo manteniendo pecho y cadera subiendo al mismo ritmo en el primer tercio.", severity: "error", penalty: 14, body_groups: ["tronco", "muslo"], comp: { lower_back: 0.35 } });
-        }
-      }
-      if (peakF.view_plane === "lateral" && frames.length >= 5) {
-        const xs = frames.map((x) => x.angles.wrist_x);
-        const torsoL = Math.max(median(frames.map((x) => x.angles.torso_len)), 0.08);
-        const driftRatio = (Math.max(...xs) - Math.min(...xs)) / torsoL;
-        if (driftRatio > 0.34) {
-          f.push({ code: "squat_bar_drift", title_es: "Trayectoria horizontal inestable", detail_es: `Las muñecas/barra se desplazaron ${Math.round(driftRatio * 100)}% del largo del tronco en horizontal.`, cue_es: "Mantén el peso centrado sobre la mitad del pie buscando una línea vertical recta.", severity: "warning", penalty: 8, body_groups: ["brazo", "tronco"] });
-        }
-      }
-      return f;
-    },
-  },
-  bench_press: {
-    id: "bench_press", name_es: "Press de banca", category: "Empuje / Torso",
-    primary_angle: "elbow", secondary_angle: "forearm_tilt",
-    primary_label_es: "Ángulo de codo", secondary_label_es: "Verticalidad de antebrazo",
-    phase_direction: "decreasing", start_angle_ideal: 168, peak_angle_ideal: 82,
-    ideal_sec_start: 5, ideal_sec_peak: 6, min_rom: 34,
-    description_es: "Evalúa recorrido hasta el pecho, verticalidad de antebrazos y extensión final.",
-    muscles: [
-      { muscle_id: "chest", name_es: "Pectoral mayor", role: "primary", w: 1.0 },
-      { muscle_id: "triceps", name_es: "Tríceps", role: "secondary", w: 0.76 },
-      { muscle_id: "front_delt", name_es: "Deltoides anterior", role: "secondary", w: 0.72 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.3 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const mf = Math.max(...frames.map((x) => x.angles.forearm_tilt));
-      const endE = Math.max(frames[0].angles.elbow, frames[frames.length - 1].angles.elbow);
-      if (r.peak_angle > 105) f.push({ code: "bench_shallow", title_es: "Recorrido incompleto", detail_es: `El codo bajó solo a ${Math.round(r.peak_angle)}° (ideal 75°–90°).`, cue_es: "Desciende la barra controladamente hasta rozar la línea media del pecho.", severity: "error", penalty: 22, body_groups: ["brazo", "antebrazo"] });
-      if (mf > 22) f.push({ code: "bench_forearm_tilt", title_es: "Antebrazos no verticales", detail_es: `Desviación de ${Math.round(mf)}° respecto a la vertical.`, cue_es: "Ajusta el agarre para apilar muñecas y codos en vertical.", severity: "warning", penalty: 12, body_groups: ["antebrazo"], comp: { front_delt: 0.25 } });
-      if (endE < 155) f.push({ code: "bench_no_lockout", title_es: "Extensión final corta", detail_es: `Codos terminaron en ${Math.round(endE)}°.`, cue_es: "Completa el empuje manteniendo escápulas retraídas.", severity: "warning", penalty: 8, body_groups: ["brazo"] });
-      return f;
-    },
-  },
-  deadlift: {
-    id: "deadlift", name_es: "Peso muerto", category: "Cadena posterior",
-    primary_angle: "hip", secondary_angle: "torso_tilt",
-    primary_label_es: "Ángulo de cadera", secondary_label_es: "Inclinación de espalda",
-    phase_direction: "decreasing", start_angle_ideal: 174, peak_angle_ideal: 74,
-    ideal_sec_start: 6, ideal_sec_peak: 58, min_rom: 34,
-    description_es: "Evalúa bisagra de cadera, ángulo del tronco y bloqueo completo.",
-    muscles: [
-      { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 1.0 },
-      { muscle_id: "hamstrings", name_es: "Isquiotibiales", role: "primary", w: 0.95 },
-      { muscle_id: "lower_back", name_es: "Erectores espinales", role: "primary", w: 0.85 },
-      { muscle_id: "lats", name_es: "Dorsal ancho", role: "stabilizer", w: 0.55 },
-      { muscle_id: "traps", name_es: "Trapecio", role: "secondary", w: 0.5 },
-      { muscle_id: "forearms", name_es: "Antebrazo", role: "stabilizer", w: 0.45 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
-      const endH = frames[frames.length - 1].angles.hip;
-      if (r.peak_angle > 110) f.push({ code: "dl_shallow_hinge", title_es: "Bisagra de cadera corta", detail_es: `La cadera solo cerró hasta ${Math.round(r.peak_angle)}°.`, cue_es: "Lleva la cadera atrás con la barra pegada a muslos y espinillas.", severity: "error", penalty: 20, body_groups: ["tronco", "muslo"] });
-      if (maxT > 78) f.push({ code: "dl_excess_lean", title_es: "Tronco casi horizontal", detail_es: `Inclinación de ${Math.round(maxT)}°.`, cue_es: "Mantén la espalda neutra sin redondear la zona lumbar.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { lower_back: 0.4 } });
-      if (endH < 160) f.push({ code: "dl_incomplete_lockout", title_es: "Bloqueo de cadera incompleto", detail_es: `Cadera terminó en ${Math.round(endH)}°.`, cue_es: "Aprieta glúteos arriba sin hiperextender la espalda.", severity: "warning", penalty: 10, body_groups: ["tronco", "muslo"] });
-      const asc = frames.slice(r.peak_local_idx);
-      if (asc.length >= 5) {
-        const earlyEnd = Math.max(2, Math.floor(asc.length * 0.42));
-        const torsoBot = asc[0].angles.torso_tilt;
-        const torsoEarlyMax = Math.max(...asc.slice(0, earlyEnd).map((x) => x.angles.torso_tilt));
-        if (torsoEarlyMax - torsoBot >= 9.0) {
-          f.push({ code: "dl_hips_rise_early", title_es: "Caderas suben antes que la espalda", detail_es: `El tronco se inclinó ${Math.round(torsoEarlyMax - torsoBot)}° extra al despegar.`, cue_es: "Empuja el suelo con las piernas manteniendo el pecho firme para no tirar primero con la lumbar.", severity: "error", penalty: 14, body_groups: ["tronco"], comp: { lower_back: 0.35 } });
-        }
-      }
-      return f;
-    },
-  },
-  bicep_curl: {
-    id: "bicep_curl", name_es: "Curl de bíceps", category: "Brazo / Aislamiento",
-    primary_angle: "elbow", secondary_angle: "upper_arm_tilt",
-    primary_label_es: "Flexión de codo", secondary_label_es: "Estabilidad del brazo",
-    phase_direction: "decreasing", start_angle_ideal: 166, peak_angle_ideal: 42,
-    ideal_sec_start: 6, ideal_sec_peak: 10, min_rom: 45,
-    description_es: "Controla recorrido completo, codos fijos y ausencia de balanceo lumbar.",
-    muscles: [
-      { muscle_id: "biceps", name_es: "Bíceps braquial", role: "primary", w: 1.0 },
-      { muscle_id: "forearms", name_es: "Antebrazo", role: "secondary", w: 0.65 },
-      { muscle_id: "front_delt", name_es: "Deltoides anterior", role: "stabilizer", w: 0.28 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.25 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const startE = Math.max(frames[0].angles.elbow, frames[frames.length - 1].angles.elbow);
-      const maxUA = Math.max(...frames.map((x) => x.angles.upper_arm_tilt));
-      const tv = frames.map((x) => x.angles.torso_tilt);
-      const swing = Math.max(...tv) - Math.min(...tv);
-      if (r.peak_angle > 62) f.push({ code: "curl_short_top", title_es: "Flexión incompleta arriba", detail_es: `El codo solo cerró hasta ${Math.round(r.peak_angle)}°.`, cue_es: "Aprieta el bíceps 1s arriba llevando la carga al hombro.", severity: "warning", penalty: 14, body_groups: ["antebrazo"] });
-      if (startE < 145) f.push({ code: "curl_short_bottom", title_es: "Extensión corta abajo", detail_es: `Solo abriste hasta ${Math.round(startE)}°.`, cue_es: "Extiende abajo para aprovechar todo el recorrido.", severity: "warning", penalty: 10, body_groups: ["antebrazo"] });
-      if (maxUA > 28) f.push({ code: "curl_elbow_drift", title_es: "Codos adelantados", detail_es: `El húmero se adelantó ${Math.round(maxUA)}°.`, cue_es: "Fija los codos pegados al costado.", severity: "error", penalty: 18, body_groups: ["brazo"], comp: { front_delt: 0.35 } });
-      if (swing > 14) f.push({ code: "curl_swing", title_es: "Balanceo de tronco (inercia)", detail_es: `El torso osciló ${Math.round(swing)}°.`, cue_es: "Baja el peso y estabiliza abdomen y glúteos.", severity: "error", penalty: 22, body_groups: ["tronco"], comp: { lower_back: 0.38, front_delt: 0.2 } });
-      return f;
-    },
-  },
-  overhead_press: {
-    id: "overhead_press", name_es: "Press militar", category: "Hombro / Empuje vertical",
-    primary_angle: "elbow", secondary_angle: "torso_tilt",
-    primary_label_es: "Extensión de codo", secondary_label_es: "Control lumbar",
-    phase_direction: "increasing", start_angle_ideal: 78, peak_angle_ideal: 172,
-    ideal_sec_start: 6, ideal_sec_peak: 7, min_rom: 36,
-    description_es: "Vigila el bloqueo sobre la cabeza y el control de arqueo lumbar.",
-    muscles: [
-      { muscle_id: "front_delt", name_es: "Deltoides anterior", role: "primary", w: 1.0 },
-      { muscle_id: "triceps", name_es: "Tríceps", role: "primary", w: 0.85 },
-      { muscle_id: "side_delt", name_es: "Deltoides lateral", role: "secondary", w: 0.72 },
-      { muscle_id: "traps", name_es: "Trapecio", role: "secondary", w: 0.55 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.5 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
-      const minE = Math.min(...frames.map((x) => x.angles.elbow));
-      if (r.peak_angle < 160) f.push({ code: "ohp_short_lockout", title_es: "Bloqueo superior incompleto", detail_es: `Extensión máxima de codo: ${Math.round(r.peak_angle)}°.`, cue_es: "Alinea muñecas, hombros y cadera arriba.", severity: "error", penalty: 18, body_groups: ["brazo", "antebrazo"] });
-      if (minE > 95) f.push({ code: "ohp_shallow_bottom", title_es: "Descenso corto", detail_es: `Los codos solo bajaron a ${Math.round(minE)}°.`, cue_es: "Baja hasta la barbilla/clavícula antes de volver a empujar.", severity: "warning", penalty: 12, body_groups: ["antebrazo"] });
-      if (maxT > 18) f.push({ code: "ohp_hyperextend", title_es: "Excesiva inclinación lumbar", detail_es: `Torso inclinado ${Math.round(maxT)}°.`, cue_es: "Contrae glúteos y abdomen para proteger la lumbar.", severity: "error", penalty: 20, body_groups: ["tronco"], comp: { lower_back: 0.42 } });
-      return f;
-    },
-  },
-  lunge: {
-    id: "lunge", name_es: "Zancada", category: "Pierna / Unilateral",
-    primary_angle: "knee", secondary_angle: "torso_tilt",
-    primary_label_es: "Ángulo rodilla delantera", secondary_label_es: "Verticalidad de tronco",
-    phase_direction: "decreasing", start_angle_ideal: 172, peak_angle_ideal: 90,
-    ideal_sec_start: 6, ideal_sec_peak: 14, min_rom: 32,
-    description_es: "Mide profundidad de la rodilla delantera y estabilidad del tronco.",
-    muscles: [
-      { muscle_id: "quads", name_es: "Cuádriceps", role: "primary", w: 0.96 },
-      { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 0.94 },
-      { muscle_id: "hamstrings", name_es: "Isquiotibiales", role: "secondary", w: 0.58 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.45 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
-      if (r.peak_angle > 108) f.push({ code: "lunge_shallow", title_es: "Zancada poco profunda", detail_es: `Rodilla delantera en ${Math.round(r.peak_angle)}° (ideal ~90°).`, cue_es: "Desciende verticalmente acercando la rodilla trasera al suelo.", severity: "error", penalty: 20, body_groups: ["muslo", "pantorrilla"] });
-      if (maxT > 26) f.push({ code: "lunge_lean", title_es: "Tronco inclinado delante", detail_es: `Inclinación máxima: ${Math.round(maxT)}°.`, cue_es: "Mantén pecho erguido y peso repartido.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { lower_back: 0.25 } });
-      return f;
-    },
-  },
-  pushup: {
-    id: "pushup", name_es: "Flexiones", category: "Empuje / Peso corporal",
-    primary_angle: "elbow", secondary_angle: "plank",
-    primary_label_es: "Ángulo de codo", secondary_label_es: "Alineación plancha",
-    phase_direction: "decreasing", start_angle_ideal: 170, peak_angle_ideal: 86,
-    ideal_sec_start: 176, ideal_sec_peak: 174, min_rom: 34,
-    description_es: "Analiza profundidad del pecho y alineación recta hombro–cadera–tobillo.",
-    muscles: [
-      { muscle_id: "chest", name_es: "Pectoral mayor", role: "primary", w: 1.0 },
-      { muscle_id: "triceps", name_es: "Tríceps", role: "secondary", w: 0.8 },
-      { muscle_id: "front_delt", name_es: "Deltoides anterior", role: "secondary", w: 0.68 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.68 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const minP = Math.min(...frames.map((x) => x.angles.plank));
-      if (r.peak_angle > 108) f.push({ code: "pushup_shallow", title_es: "Flexión corta", detail_es: `El codo solo llegó a ${Math.round(r.peak_angle)}°.`, cue_es: "Baja el pecho hasta quedar cerca del suelo.", severity: "error", penalty: 22, body_groups: ["brazo", "antebrazo"] });
-      if (minP < 156) f.push({ code: "pushup_hip_sag", title_es: "Cadera caída o elevada", detail_es: `Alineación plancha mínima de ${Math.round(minP)}°.`, cue_es: "Aprieta abdomen y glúteos para formar una línea recta.", severity: "error", penalty: 20, body_groups: ["tronco"], comp: { lower_back: 0.35 } });
-      return f;
-    },
-  },
-  row: {
-    id: "row", name_es: "Remo", category: "Tirón horizontal / Espalda",
-    primary_angle: "elbow", secondary_angle: "torso_tilt",
-    primary_label_es: "Ángulo de codo", secondary_label_es: "Estabilidad de tronco",
-    phase_direction: "decreasing", start_angle_ideal: 168, peak_angle_ideal: 74,
-    ideal_sec_start: 50, ideal_sec_peak: 48, min_rom: 35,
-    description_es: "Evalúa tirón completo, retracción escapular y estabilidad lumbar.",
-    muscles: [
-      { muscle_id: "lats", name_es: "Dorsal ancho", role: "primary", w: 1.0 },
-      { muscle_id: "upper_back", name_es: "Espalda media", role: "primary", w: 0.9 },
-      { muscle_id: "rear_delt", name_es: "Deltoides posterior", role: "secondary", w: 0.68 },
-      { muscle_id: "biceps", name_es: "Bíceps", role: "secondary", w: 0.62 },
-      { muscle_id: "lower_back", name_es: "Erectores espinales", role: "stabilizer", w: 0.55 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const tv = frames.map((x) => x.angles.torso_tilt);
-      const swing = Math.max(...tv) - Math.min(...tv);
-      if (r.peak_angle > 98) f.push({ code: "row_short_pull", title_es: "Tirón incompleto", detail_es: `Codo cerró hasta ${Math.round(r.peak_angle)}°.`, cue_es: "Lleva los codos atrás juntando las escápulas.", severity: "warning", penalty: 14, body_groups: ["brazo"] });
-      if (mean(tv) < 28) f.push({ code: "row_too_upright", title_es: "Torso demasiado erguido", detail_es: `Inclinación media: ${Math.round(mean(tv))}°.`, cue_es: "Inclina más la cadera atrás.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { traps: 0.35 } });
-      if (swing > 16) f.push({ code: "row_swing", title_es: "Impulso con la espalda", detail_es: `El torso osciló ${Math.round(swing)}°.`, cue_es: "Mantén estable el ángulo del tronco.", severity: "error", penalty: 20, body_groups: ["tronco"], comp: { lower_back: 0.4 } });
-      return f;
-    },
-  },
-  cable_row: {
-    id: "cable_row", name_es: "Remo en polea / máquina", category: "Tirón horizontal / Máquina",
-    primary_angle: "elbow", secondary_angle: "shoulder",
-    primary_label_es: "Flexión de codo", secondary_label_es: "Extensión de hombro",
-    phase_direction: "decreasing", start_angle_ideal: 168, peak_angle_ideal: 74,
-    ideal_sec_start: 78, ideal_sec_peak: 16, min_rom: 34,
-    description_es: "Evalúa recorrido horizontal del tirón, retracción del codo atrás, extensión frontal y control del balanceo.",
-    muscles: [
-      { muscle_id: "lats", name_es: "Dorsal ancho", role: "primary", w: 1.0 },
-      { muscle_id: "upper_back", name_es: "Romboides / Espalda media", role: "primary", w: 0.92 },
-      { muscle_id: "rear_delt", name_es: "Deltoides posterior", role: "secondary", w: 0.72 },
-      { muscle_id: "biceps", name_es: "Bíceps", role: "secondary", w: 0.6 },
-      { muscle_id: "forearms", name_es: "Antebrazo / Agarre", role: "stabilizer", w: 0.45 },
-      { muscle_id: "core", name_es: "Core (estabilidad)", role: "stabilizer", w: 0.35 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const startE = Math.max(frames[0].angles.elbow, frames[frames.length - 1].angles.elbow);
-      const minSh = Math.min(...frames.map((x) => x.angles.shoulder));
-      const tv = frames.map((x) => x.angles.torso_tilt);
-      const swing = Math.max(...tv) - Math.min(...tv);
-      if (r.peak_angle > 98) f.push({ code: "crow_short_pull", title_es: "Tirón incompleto", detail_es: `El codo solo cerró hasta ${Math.round(r.peak_angle)}° (objetivo ≤ 82°).`, cue_es: "Lleva el agarre hacia el abdomen/costillas juntando las escápulas al final.", severity: "warning", penalty: 16, body_groups: ["brazo"] });
-      if (startE < 146) f.push({ code: "crow_short_stretch", title_es: "Extensión frontal corta", detail_es: `Los codos solo se extendieron hasta ${Math.round(startE)}° al soltar.`, cue_es: "Deja avanzar ligeramente los brazos al frente para estirar el dorsal.", severity: "warning", penalty: 10, body_groups: ["antebrazo"] });
-      if (minSh > 46) f.push({ code: "crow_low_shoulder_ext", title_es: "Codos poco retrasados", detail_es: `El hombro solo cerró hasta ${Math.round(minSh)}°; tira más del bíceps que de la espalda.`, cue_es: "Inicia el tirón llevando los codos hacia atrás, no flexionando solo las manos.", severity: "warning", penalty: 14, body_groups: ["brazo"], comp: { biceps: 0.35 } });
-      if (swing > 20) f.push({ code: "crow_torso_swing", title_es: "Balanceo excesivo de espalda", detail_es: `El torso osciló ${Math.round(swing)}° durante el tirón horizontal.`, cue_es: "Mantén pecho alto y cadera firme; baja el peso si necesitas impulsarte.", severity: "error", penalty: 18, body_groups: ["tronco"], comp: { lower_back: 0.4 } });
-      return f;
-    },
-  },
-  lateral_raise: {
-    id: "lateral_raise", name_es: "Elevaciones laterales", category: "Hombro / Aislamiento",
-    primary_angle: "shoulder", secondary_angle: "torso_tilt",
-    primary_label_es: "Abducción de hombro", secondary_label_es: "Balanceo de tronco",
-    phase_direction: "increasing", start_angle_ideal: 14, peak_angle_ideal: 90,
-    ideal_sec_start: 5, ideal_sec_peak: 6, min_rom: 32,
-    description_es: "Comprueba altura (90°), control excéntrico y ausencia de balanceo.",
-    muscles: [
-      { muscle_id: "side_delt", name_es: "Deltoides lateral", role: "primary", w: 1.0 },
-      { muscle_id: "traps", name_es: "Trapecio superior", role: "secondary", w: 0.45 },
-      { muscle_id: "front_delt", name_es: "Deltoides anterior", role: "stabilizer", w: 0.3 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const tv = frames.map((x) => x.angles.torso_tilt);
-      const swing = Math.max(...tv) - Math.min(...tv);
-      if (r.peak_angle < 70) f.push({ code: "lat_short", title_es: "Elevación corta", detail_es: `Abducción máxima: ${Math.round(r.peak_angle)}°.`, cue_es: "Sube hasta la línea horizontal de los hombros.", severity: "warning", penalty: 14, body_groups: ["brazo"] });
-      else if (r.peak_angle > 115) f.push({ code: "lat_too_high", title_es: "Elevación excesiva", detail_es: `Subiste hasta ${Math.round(r.peak_angle)}°.`, cue_es: "Frena a la altura del hombro para aislar el deltoides lateral.", severity: "warning", penalty: 10, body_groups: ["brazo"], comp: { traps: 0.35 } });
-      if (swing > 12) f.push({ code: "lat_swing", title_es: "Impulso con el tronco", detail_es: `Balanceo de ${Math.round(swing)}°.`, cue_es: "Reduce carga y controla la subida.", severity: "error", penalty: 18, body_groups: ["tronco"], comp: { traps: 0.25 } });
-      return f;
-    },
-  },
-  pullup: {
-    id: "pullup", name_es: "Dominadas / Jalón", category: "Tirón vertical / Espalda",
-    primary_angle: "elbow", secondary_angle: "shoulder",
-    primary_label_es: "Flexión de codo", secondary_label_es: "Ángulo de hombro",
-    phase_direction: "decreasing", start_angle_ideal: 168, peak_angle_ideal: 60,
-    ideal_sec_start: 165, ideal_sec_peak: 58, min_rom: 40,
-    description_es: "Mide extensión completa abajo y altura del tirón hasta barbilla/pecho.",
-    muscles: [
-      { muscle_id: "lats", name_es: "Dorsal ancho", role: "primary", w: 1.0 },
-      { muscle_id: "upper_back", name_es: "Espalda media", role: "secondary", w: 0.78 },
-      { muscle_id: "biceps", name_es: "Bíceps", role: "secondary", w: 0.76 },
-      { muscle_id: "forearms", name_es: "Antebrazo", role: "stabilizer", w: 0.55 },
-      { muscle_id: "core", name_es: "Core", role: "stabilizer", w: 0.4 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const maxE = Math.max(frames[0].angles.elbow, frames[frames.length - 1].angles.elbow);
-      if (r.peak_angle > 82) f.push({ code: "pull_short_top", title_es: "Subida incompleta", detail_es: `Flexión mínima de codo: ${Math.round(r.peak_angle)}°.`, cue_es: "Lleva el pecho/barbilla hacia la barra bajando codos a las costillas.", severity: "error", penalty: 20, body_groups: ["brazo", "antebrazo"] });
-      if (maxE < 145) f.push({ code: "pull_short_bottom", title_es: "Extensión incompleta abajo", detail_es: `Solo extendiste hasta ${Math.round(maxE)}°.`, cue_es: "Controla el descenso hasta estirar casi por completo.", severity: "warning", penalty: 12, body_groups: ["antebrazo"] });
-      return f;
-    },
-  },
-  hip_thrust: {
-    id: "hip_thrust", name_es: "Hip thrust", category: "Glúteo / Empuje de cadera",
-    primary_angle: "hip", secondary_angle: "torso_tilt",
-    primary_label_es: "Extensión de cadera", secondary_label_es: "Inclinación de tronco",
-    phase_direction: "increasing", start_angle_ideal: 94, peak_angle_ideal: 178,
-    ideal_sec_start: 46, ideal_sec_peak: 90, min_rom: 26,
-    description_es: "Evalúa extensión/bloqueo de cadera arriba, descenso controlado, verticalidad de espinillas y control lumbar (válido también para puente de glúteo).",
-    muscles: [
-      { muscle_id: "glutes", name_es: "Glúteo mayor", role: "primary", w: 1.0 },
-      { muscle_id: "hamstrings", name_es: "Isquiotibiales", role: "secondary", w: 0.68 },
-      { muscle_id: "quads", name_es: "Cuádriceps", role: "secondary", w: 0.42 },
-      { muscle_id: "core", name_es: "Core / Abdomen", role: "stabilizer", w: 0.5 },
-      { muscle_id: "lower_back", name_es: "Erectores espinales", role: "stabilizer", w: 0.4 },
-    ],
-    check(r, frames) {
-      const f = [];
-      const botH = Math.min(frames[0].angles.hip, frames[frames.length - 1].angles.hip);
-      const peakF = frames[r.peak_local_idx];
-      const shinP = peakF.angles.shin_tilt ?? 0;
-      const maxT = Math.max(...frames.map((x) => x.angles.torso_tilt));
-      if (r.peak_angle < 162) f.push({ code: "ht_incomplete_lockout", title_es: "Bloqueo de cadera incompleto", detail_es: `La cadera solo abrió hasta ${Math.round(r.peak_angle)}° arriba (objetivo ≥ 170°).`, cue_es: "Empuja con los talones y contrae glúteos al máximo arriba hasta alinear hombros, cadera y rodillas.", severity: "error", penalty: 22, body_groups: ["tronco", "muslo"], comp: { glutes: -0.22 } });
-      if (botH > 125) f.push({ code: "ht_shallow_rom", title_es: "Descenso corto", detail_es: `La cadera solo cerró hasta ${Math.round(botH)}° abajo (ideal ~90°–110°).`, cue_es: "Controla la bajada un poco más para estirar el glúteo antes de volver a subir.", severity: "warning", penalty: 12, body_groups: ["muslo"] });
-      if (shinP > 26) f.push({ code: "ht_shin_tilt", title_es: "Espinillas inclinadas en el bloqueo", detail_es: `Inclinación tibial de ${Math.round(shinP)}° arriba (ideal ≤ 18°).`, cue_es: "Ajusta la distancia de los pies para que queden debajo de las rodillas (90°) arriba.", severity: "warning", penalty: 10, body_groups: ["pantorrilla"], comp: { hamstrings: 0.25 } });
-      if (maxT > 102) f.push({ code: "ht_hyperextend", title_es: "Posible hiperextensión lumbar", detail_es: `La cadera subió por encima de la línea de hombros (tronco ${Math.round(maxT)}°).`, cue_es: "Haz retroversión pélvica arriba y evita arquear la lumbar.", severity: "warning", penalty: 12, body_groups: ["tronco"], comp: { lower_back: 0.35 } });
-      if (r.eccentric_s < 0.70) f.push({ code: "ht_fast_drop", title_es: "Descenso demasiado rápido", detail_es: `Bajada de ${r.eccentric_s}s; controla para evitar rebote.`, cue_es: "Baja la cadera de forma controlada durante 1,2–2,5 s.", severity: "warning", penalty: 8, body_groups: [] });
-      return f;
-    },
-  },
-};
 
 // ---------- Clasificador biomecánico probabilístico (prototipos gaussianos + softmax) ----------
 function pearsonCorr(a, b) {
@@ -1617,67 +1302,6 @@ export function extractExerciseFeatures(frames) {
   };
 }
 
-const EXERCISE_PROTOTYPES = {
-  cable_row: {
-    torso_med: [12, 16, 1.2], knee_r: [8, 16, 1.4], elbow_r: [84, 28, 1.5], sh_r: [56, 22, 1.9],
-    ua_max: [74, 24, 1.8], ua_med: [46, 20, 1.3], fa_med: [72, 22, 1.1],
-    el_to_wr_ratio: [0.68, 0.22, 2.3], corr_elbow_sh: [0.85, 0.30, 2.7],
-    wr_above_sh_max: [0.04, 0.36, 1.9], wr_rel_sh_y_r: [0.24, 0.24, 1.3],
-    wr_hv_ratio: [2.20, 1.05, 1.8], hip_y_norm_r: [0.05, 0.14, 0.9], knee_med: [118, 46, 0.5],
-  },
-  row: {
-    torso_med: [52, 15, 2.6], knee_r: [10, 16, 1.4], elbow_r: [82, 28, 1.5], sh_r: [48, 22, 1.5],
-    el_to_wr_ratio: [0.62, 0.24, 1.6], corr_elbow_sh: [0.78, 0.38, 1.7],
-    hip_y_norm_r: [0.06, 0.15, 1.1], sh_y_norm_r: [0.08, 0.16, 1.3], wr_above_sh_max: [-0.28, 0.45, 1.3],
-  },
-  bicep_curl: {
-    torso_med: [8, 15, 1.4], knee_r: [6, 14, 1.3], elbow_r: [108, 28, 1.8], sh_r: [13, 13, 2.0],
-    ua_max: [18, 16, 1.9], ua_med: [10, 12, 1.7], el_to_wr_ratio: [0.18, 0.16, 2.4],
-    corr_elbow_sh: [-0.45, 0.45, 2.6], wr_above_sh_max: [0.12, 0.34, 1.6],
-    wr_rel_sh_y_r: [1.12, 0.32, 1.7], wr_hv_ratio: [0.48, 0.38, 1.8], wr_above_hip_min: [-0.28, 0.26, 1.4],
-  },
-  lateral_raise: {
-    torso_med: [6, 14, 1.3], knee_r: [6, 14, 1.2], sh_r: [76, 22, 2.8],
-    elbow_r: [10, 14, 2.6], wr_above_sh_max: [0.10, 0.32, 1.2],
-  },
-  overhead_press: {
-    torso_med: [8, 15, 1.3], knee_r: [8, 16, 1.2], elbow_r: [88, 26, 1.5], sh_r: [72, 26, 1.5],
-    wr_above_sh_max: [1.02, 0.30, 2.5], hip_y_norm_r: [0.05, 0.13, 2.0],
-    corr_elbow_sh: [0.80, 0.36, 1.3], fa_med: [14, 18, 1.3],
-  },
-  pullup: {
-    torso_med: [10, 16, 1.0], elbow_r: [92, 28, 1.5], sh_r: [82, 28, 1.5],
-    wr_above_sh_max: [1.08, 0.30, 2.4], hip_y_norm_r: [0.65, 0.28, 2.3], corr_elbow_sh: [0.82, 0.36, 1.3],
-  },
-  pushup: {
-    torso_med: [78, 15, 2.5], elbow_r: [72, 26, 1.6], hip_r: [14, 26, 0.9],
-    knee_med: [168, 22, 2.0], hip_y_norm_r: [0.48, 0.24, 1.9],
-    sh_y_norm_r: [0.72, 0.28, 1.6], knee_r: [8, 16, 1.2],
-  },
-  bench_press: {
-    torso_med: [84, 14, 2.6], elbow_r: [78, 26, 1.6], hip_r: [10, 16, 1.5],
-    hip_y_norm_r: [0.04, 0.12, 2.2], sh_y_norm_r: [0.06, 0.14, 1.7], knee_r: [10, 18, 1.0],
-  },
-  squat: {
-    torso_med: [24, 18, 1.4], knee_r: [82, 24, 2.7], hip_r: [72, 26, 1.8],
-    knee_sym_gap: [2.5, 5.5, 2.2], hip_y_norm_r: [0.72, 0.30, 1.5], knee_hip_ratio: [1.10, 0.38, 1.2],
-  },
-  lunge: {
-    torso_med: [14, 16, 1.2], knee_r: [68, 24, 2.2], hip_r: [46, 22, 1.4],
-    knee_sym_gap: [20.0, 10.5, 2.4], hip_y_norm_r: [0.62, 0.30, 1.2],
-  },
-  deadlift: {
-    torso_med: [36, 18, 1.5], torso_max: [62, 16, 2.0], hip_r: [82, 26, 2.5],
-    knee_r: [34, 20, 1.8], knee_med: [158, 26, 1.6], sh_y_norm_r: [0.72, 0.30, 1.7],
-    elbow_r: [8, 16, 2.1], knee_hip_ratio: [0.42, 0.24, 1.8],
-  },
-  hip_thrust: {
-    torso_med: [62, 20, 1.8], torso_max: [78, 18, 1.5], hip_r: [60, 28, 2.3],
-    knee_r: [16, 18, 1.6], knee_med: [92, 22, 2.5], elbow_r: [18, 26, 1.0],
-    hip_y_norm_r: [0.55, 0.28, 1.5], sh_y_norm_r: [0.14, 0.24, 1.1],
-  },
-};
-
 function buildReasonsEs(exId, ft) {
   if (exId === "cable_row") {
     const rs = [
@@ -1688,6 +1312,10 @@ function buildReasonsEs(exId, ft) {
     rs.push(`Postura ${ft.knee_med < 142 ? "sentada" : "erguida"} con tronco estable (~${Math.round(ft.torso_med)}°)`);
     return rs;
   }
+  if (exId === "incline_db_press") return [`Tronco en ángulo inclinado (~${Math.round(ft.torso_med)}°) con empuje de codos (${Math.round(ft.elbow_r)}°)`, `Manos sobre los hombros con cadera y pies fijos en el banco`];
+  if (exId === "leg_press") return [`Gran flexión/extensión de rodilla (${Math.round(ft.knee_r)}°) y cadera (${Math.round(ft.hip_r)}°) con tronco inclinado fijo (~${Math.round(ft.torso_med)}°)`, `Hombros y cadera inmóviles en el respaldo de la prensa`];
+  if (exId === "leg_extension") return [`Extensión aislada de rodilla (${Math.round(ft.knee_r)}°) con cadera fija (${Math.round(ft.hip_r)}°) y postura sentada`];
+  if (exId === "tricep_pushdown") return [`Extensión aislada de codo (${Math.round(ft.elbow_r)}°) con húmero pegado al costado (hombro ${Math.round(ft.sh_r)}°)`, `Manos operando por debajo del pecho con recorrido vertical`];
   if (exId === "hip_thrust") return [`Gran extensión de cadera (${Math.round(ft.hip_r)}°) con rodillas flexionadas (~${Math.round(ft.knee_med)}°)`, `Hombros estables en apoyo mientras la cadera sube/baja (${Math.round(ft.hip_y_norm_r * 100)}% del tronco)`];
   if (exId === "row") return [`Torso inclinado estable (~${Math.round(ft.torso_med)}°) con tirón de codos (${Math.round(ft.elbow_r)}°)`, `Hombros activos (${Math.round(ft.sh_r)}°) acompañando el tirón (r=${ft.corr_elbow_sh.toFixed(2)})`];
   if (exId === "bicep_curl") {
@@ -1754,10 +1382,11 @@ export function autoDetectExerciseDetailed(frames) {
 
 // ---------- Segmentación de repeticiones ----------
 function segmentReps(sig, ts, spec, fps) {
+  if (spec.isometric) return [];
   const n = sig.length;
   if (n < 10) return [];
   const work = sig.map((v) => (spec.phase_direction === "increasing" ? v : -v));
-  const prominence = Math.max(16, spec.min_rom * 0.58);
+  const prominence = spec.min_rom < 28 ? Math.max(0.12, spec.min_rom * 0.55) : Math.max(16, spec.min_rom * 0.58);
   const minDist = Math.max(8, Math.round(fps * 0.9));
 
   // Detección simple y robusta de máximos locales con prominencia
@@ -1859,9 +1488,16 @@ function estimateFatigue(reps, frames, spec) {
     const torsoL = Math.max(median(seg.map((f) => f.angles.torso_len)), 0.08);
     let linDisp = 0;
     if (seg.length >= 2) {
-      if (["squat", "deadlift", "lunge", "pullup", "hip_thrust"].includes(spec.id)) {
+      const vt = spec.vel_track || "wrist_y";
+      if (vt === "hip_y") {
         linDisp = Math.abs(seg[seg.length - 1].angles.mid_hip_y - seg[0].angles.mid_hip_y) / torsoL;
-      } else if (spec.id === "cable_row") {
+      } else if (vt === "sh_y") {
+        linDisp = Math.abs(seg[seg.length - 1].angles.mid_sh_y - seg[0].angles.mid_sh_y) / torsoL;
+      } else if (vt === "knee_y") {
+        linDisp = Math.abs((seg[seg.length - 1].angles.knee_y ?? 0.5) - (seg[0].angles.knee_y ?? 0.5)) / torsoL;
+      } else if (vt === "ankle_y") {
+        linDisp = Math.abs((seg[seg.length - 1].angles.ankle_y ?? 0.8) - (seg[0].angles.ankle_y ?? 0.8)) / torsoL;
+      } else if (vt === "wrist_xy") {
         const dx = seg[seg.length - 1].angles.wrist_x - seg[0].angles.wrist_x;
         const dy = seg[seg.length - 1].angles.wrist_y - seg[0].angles.wrist_y;
         linDisp = Math.hypot(dx, dy) / torsoL;
@@ -2010,9 +1646,9 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
   const tsArr = frames.map((f) => f.t);
   const rawPrimary = frames.map((f) => f.angles[spec.primary_angle]);
   const smoothPrimary = movingAvg(rawPrimary, Math.max(5, Math.round(fps * 0.24) | 1));
-  const repTuples = segmentReps(smoothPrimary, tsArr, spec, fps);
+  const repTuples = spec.isometric ? [] : segmentReps(smoothPrimary, tsArr, spec, fps);
 
-  const targetRom = Math.max(Math.abs(spec.peak_angle_ideal - spec.start_angle_ideal), 1e-4);
+  const targetRom = spec.isometric ? 1 : Math.max(Math.abs(spec.peak_angle_ideal - spec.start_angle_ideal), 1e-4);
   const repsOut = [];
   const allFaults = [];
   const curvesPrim = [];
@@ -2083,8 +1719,17 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
   const domView = camCtx.view_plane;
   const allSyms = domView === "lateral" ? [] : frames.map((f) => f.symmetry).filter((x) => x !== null);
 
-  const avgForm = repsOut.length ? mean(repsOut.map((r) => r.form_score)) : 62;
-  const avgDepth = repsOut.length ? mean(repsOut.map((r) => r.depth_pct)) : clamp((Math.abs((spec.phase_direction === "decreasing" ? Math.max(...rawPrimary) - Math.min(...rawPrimary) : Math.max(...rawPrimary) - Math.min(...rawPrimary))) / targetRom) * 100, 0, 118);
+  const avgDevIso = spec.isometric ? mean(frames.map((f) => Math.abs(178 - (f.angles.plank ?? 175)))) : 0;
+  const avgForm = repsOut.length
+    ? mean(repsOut.map((r) => r.form_score))
+    : spec.isometric
+      ? clamp(100 - Math.max(0, avgDevIso - 5) * 2.5, 25, 100)
+      : 62;
+  const avgDepth = repsOut.length
+    ? mean(repsOut.map((r) => r.depth_pct))
+    : spec.isometric
+      ? 100
+      : clamp((Math.abs(Math.max(...rawPrimary) - Math.min(...rawPrimary)) / targetRom) * 100, 0, 118);
   const avgRom = repsOut.length ? mean(repsOut.map((r) => r.rom_deg)) : Math.max(...rawPrimary) - Math.min(...rawPrimary);
   const actualMean = repsOut.length ? Array.from({ length: 51 }, (_, i) => Math.round(mean(curvesPrim.map((c) => c[i])) * 100) / 100) : resample(rawPrimary, 51);
   const idealCurve = Array.from({ length: 51 }, (_, i) => Math.round((spec.start_angle_ideal + (spec.peak_angle_ideal - spec.start_angle_ideal) * smoothBell(i / 50)) * 100) / 100);
@@ -2164,7 +1809,8 @@ export function analyzePoseSequence(poses, timestamps, fps, exerciseId = "auto",
       engine_label: videoMeta.engine_label || null,
     },
     exercise: {
-      id: spec.id, name_es: spec.name_es, category: spec.category,
+      id: spec.id, name_es: spec.name_es, group_es: spec.group_es || "General", category: spec.category,
+      overlay_mode: spec.overlay_mode || "upper", isometric: Boolean(spec.isometric),
       auto_detected: wasAuto, confidence: detConf, candidates, detection_reasons_es: reasons,
       primary_angle: spec.primary_angle, primary_label_es: spec.primary_label_es,
       ideal_peak_angle: spec.peak_angle_ideal, ideal_start_angle: spec.start_angle_ideal,

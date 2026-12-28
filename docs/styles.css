@@ -125,9 +125,16 @@ body {
   cursor: pointer;
 }
 
-.select-group select option {
+.select-group select option,
+.select-group select optgroup {
   background: var(--surface-2);
   color: var(--text);
+}
+
+.select-group select optgroup {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-style: normal;
 }
 
 .btn {

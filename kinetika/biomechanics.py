@@ -51,7 +51,13 @@ def _segment_reps(
     else:
         work = -sig  # invertimos para buscar mínimos como picos
 
-    prominence = max(16.0, spec.min_rom_for_rep * 0.58)
+    if getattr(spec, "isometric", False):
+        return []
+    prominence = (
+        max(0.12, spec.min_rom_for_rep * 0.55)
+        if spec.min_rom_for_rep < 28.0
+        else max(16.0, spec.min_rom_for_rep * 0.58)
+    )
     min_dist = max(8, int(round(fps * 0.9)))
     peaks, _ = find_peaks(work, prominence=prominence, distance=min_dist)
 
@@ -378,6 +384,7 @@ def analyze_pose_sequence(
     all_syms = [] if cam_ctx["view_plane"] == "lateral" else [f["symmetry"] for f in frames if f["symmetry"] is not None]
     avg_symmetry = round(float(np.mean(all_syms)), 1) if all_syms else None
 
+    is_iso = bool(getattr(spec, "isometric", False))
     if reps_out:
         avg_form = round(float(np.mean([r["form_score"] for r in reps_out])), 1)
         avg_depth = round(float(np.mean([r["depth_pct"] for r in reps_out])), 1)
@@ -393,6 +400,16 @@ def analyze_pose_sequence(
             round(float(np.mean([c[idx] for c in resampled_secondary_list])), 2)
             for idx in range(51)
         ]
+    elif is_iso:
+        plank_vals = [float(f["angles"].get("plank", 175.0)) for f in frames]
+        avg_dev = float(np.mean([abs(178.0 - v) for v in plank_vals])) if plank_vals else 0.0
+        avg_form = round(float(np.clip(100.0 - max(0.0, avg_dev - 5.0) * 2.5, 25.0, 100.0)), 1)
+        avg_depth = 100.0
+        avg_rom = round(float(max(raw_primary) - min(raw_primary)), 1) if len(raw_primary) else 0.0
+        avg_ecc, avg_con = 0.0, 0.0
+        valid_reps = 0
+        actual_curve_mean = _resample_curve([float(v) for v in raw_primary], 51)
+        actual_sec_mean = _resample_curve([float(v) for v in raw_secondary], 51)
     else:
         # Si es un clip muy corto o una sola postura estática
         peak_val = float(np.min(raw_primary) if spec.phase_direction == "decreasing" else np.max(raw_primary))
@@ -494,8 +511,11 @@ def analyze_pose_sequence(
         "exercise": {
             "id": spec.id,
             "name_es": spec.name_es,
+            "group_es": getattr(spec, "group_es", "General"),
             "category": spec.category,
             "recommended_view": spec.recommended_view,
+            "overlay_mode": getattr(spec, "overlay_mode", "upper"),
+            "isometric": bool(getattr(spec, "isometric", False)),
             "auto_detected": was_auto,
             "confidence": det_conf,
             "candidates": det_candidates,

@@ -1,9 +1,9 @@
 import {
-  LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother,
+  LM, SKELETON_SEGMENTS, KEY_JOINTS, TRAIL_JOINTS, PoseSmoother, EXERCISES, EXERCISE_GROUPS,
   selectPrimarySubject, interpolateMissing, refinePoseSequence, analyzePoseSequence,
   generateDemoReport, renderMarkdownSummary, estimateRollFromImageDataList,
-} from "./engine.js?v=8";
-import { getYoloPoseDetector, getTopDownVitPoseDetector } from "./pose_yolo.js?v=8";
+} from "./engine.js?v=9";
+import { getYoloPoseDetector, getTopDownVitPoseDetector } from "./pose_yolo.js?v=9";
 
 const MODEL_URLS = {
   lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
@@ -55,6 +55,33 @@ const bgCanvas = document.createElement("canvas");
 const bgCtx = bgCanvas.getContext("2d");
 const maskCanvas = document.createElement("canvas");
 const maskCtx = maskCanvas.getContext("2d");
+
+function populateExerciseSelect() {
+  const sel = $("exercise-select");
+  if (!sel) return;
+  const cur = sel.value || "auto";
+  sel.innerHTML = "";
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "auto";
+  autoOpt.textContent = "Auto-detectar (patrón principal)";
+  sel.appendChild(autoOpt);
+
+  for (const grp of EXERCISE_GROUPS) {
+    const items = Object.values(EXERCISES).filter((ex) => ex.group_es === grp);
+    if (!items.length) continue;
+    const og = document.createElement("optgroup");
+    og.label = `${grp} (${items.length})`;
+    for (const ex of items) {
+      const opt = document.createElement("option");
+      opt.value = ex.id;
+      opt.textContent = ex.name_es;
+      og.appendChild(opt);
+    }
+    sel.appendChild(og);
+  }
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  else sel.value = "auto";
+}
 
 function showToast(msg, ms = 3600) {
   const el = $("toast");
@@ -210,10 +237,20 @@ function applyReport(report, isDemo = false, preserveFrame = false) {
   $("metric-vloss").textContent = `Pérdida vel. ${Math.round(ft.velocity_loss_pct || 0)}%`;
 
   // KPIs
-  $("metric-reps").textContent = `${sm.valid_reps} / ${sm.total_reps}`;
-  $("metric-depth").textContent = `${Math.round(sm.depth_pct)}%`;
-  $("metric-rom-sub").textContent = `${Math.round(sm.rom_deg)}° de recorrido`;
-  $("metric-tempo").textContent = `${sm.avg_eccentric_s.toFixed(1)} / ${sm.avg_concentric_s.toFixed(1)}s`;
+  if (ex.isometric) {
+    const avgPlank = report.frames.length
+      ? report.frames.reduce((a, f) => a + (f.angles.plank ?? 175), 0) / report.frames.length
+      : 175;
+    $("metric-reps").textContent = "Isom.";
+    $("metric-depth").textContent = `${Math.round(avgPlank)}°`;
+    $("metric-rom-sub").textContent = `alineación media (${meta.duration_s}s)`;
+    $("metric-tempo").textContent = `${meta.duration_s}s`;
+  } else {
+    $("metric-reps").textContent = `${sm.valid_reps} / ${sm.total_reps}`;
+    $("metric-depth").textContent = `${Math.round(sm.depth_pct)}%`;
+    $("metric-rom-sub").textContent = `${Math.round(sm.rom_deg)}° de recorrido`;
+    $("metric-tempo").textContent = `${sm.avg_eccentric_s.toFixed(1)} / ${sm.avg_concentric_s.toFixed(1)}s`;
+  }
   $("metric-sym").textContent = sm.symmetry_pct !== null && sm.symmetry_pct !== undefined ? `${Math.round(sm.symmetry_pct)}%` : "N/A";
   $("metric-sym-sub").textContent = sm.symmetry_pct !== null && sm.symmetry_pct !== undefined ? "simetría bilateral" : "vista lateral (1 plano)";
 
@@ -276,6 +313,12 @@ function renderFatiguePanel(ft) {
 function renderRepsPanel(reps) {
   const el = $("reps-list");
   el.innerHTML = "";
+  if (state.report?.exercise?.isometric) {
+    const dur = state.report.meta?.duration_s ?? 0;
+    const sc = Math.round(state.report.summary?.form_score ?? 0);
+    el.innerHTML = `<p class="tab-hint">Ejercicio isométrico: tiempo mantenido <strong>${dur}s</strong> con puntuación de alineación <strong>${sc}/100</strong>.</p>`;
+    return;
+  }
   if (!reps.length) {
     el.innerHTML = `<p class="tab-hint">No se segmentaron repeticiones completas. Prueba con un clip que muestre al menos 1–2 repeticiones claras de cuerpo completo.</p>`;
     return;
@@ -467,7 +510,12 @@ function drawSkeleton(pose, box, opts = {}) {
       ctx.beginPath(); ctx.roundRect(tx - tw / 2 - 5, ty - 9, tw + 10, 18, 4); ctx.fill(); ctx.stroke();
       ctx.fillStyle = "#edf1f6"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(txt, tx, ty + 0.5);
     };
-    if (["squat", "lunge", "deadlift", "hip_thrust"].includes(exId)) {
+    const mode = state.report?.exercise?.overlay_mode || (["squat", "lunge", "deadlift", "hip_thrust"].includes(exId) ? "lower" : "upper");
+    if (mode === "ankle") {
+      const toe = pt(useR ? LM.RIGHT_FOOT_INDEX : LM.LEFT_FOOT_INDEX);
+      arc(knee, ankle, toe, angles.ankle ?? 90, "Tob", faultGroups.has("pie") ? COLORS.err : COLORS.good);
+      arc(hip, knee, ankle, angles.knee, "Rod", faultGroups.has("pantorrilla") ? COLORS.err : COLORS.left);
+    } else if (mode === "lower") {
       arc(hip, knee, ankle, angles.knee, "Rod", faultGroups.has("pantorrilla") ? COLORS.err : COLORS.good);
       arc(sh, hip, knee, angles.hip, "Cad", faultGroups.has("tronco") ? COLORS.err : COLORS.left);
     } else {
@@ -599,14 +647,21 @@ function drawCurveChart() {
     ? state.report.curves.best_rep_primary
     : null;
   const all = bestRep ? [...ideal, ...actual, ...bestRep] : [...ideal, ...actual];
-  const mn = Math.floor((Math.min(...all) - 10) / 10) * 10, mx = Math.ceil((Math.max(...all) + 10) / 10) * 10;
-  const ry = Math.max(20, mx - mn);
+  const isRatio = state.report.exercise.primary_angle === "knee_to_ankle_ratio";
+  const mn = isRatio ? Math.max(0, Math.floor((Math.min(...all) - 0.15) * 10) / 10) : Math.floor((Math.min(...all) - 10) / 10) * 10;
+  const mx = isRatio ? Math.ceil((Math.max(...all) + 0.15) * 10) / 10 : Math.ceil((Math.max(...all) + 10) / 10) * 10;
+  const ry = Math.max(isRatio ? 0.4 : 20, mx - mn);
   const xOf = (i) => pad.l + (i / (ideal.length - 1)) * pw;
   const yOf = (v) => pad.t + ph - ((v - mn) / ry) * ph;
 
   cctx.strokeStyle = "rgba(235,241,248,0.08)"; cctx.fillStyle = "#6c7788"; cctx.font = '10.5px "JetBrains Mono", monospace';
   cctx.textAlign = "right"; cctx.textBaseline = "middle";
-  for (let k = 0; k <= 4; k++) { const v = mn + (ry * k) / 4; const y = yOf(v); cctx.beginPath(); cctx.moveTo(pad.l, y); cctx.lineTo(w - pad.r, y); cctx.stroke(); cctx.fillText(`${Math.round(v)}°`, pad.l - 6, y); }
+  for (let k = 0; k <= 4; k++) {
+    const v = mn + (ry * k) / 4;
+    const y = yOf(v);
+    cctx.beginPath(); cctx.moveTo(pad.l, y); cctx.lineTo(w - pad.r, y); cctx.stroke();
+    cctx.fillText(isRatio ? `${v.toFixed(1)}×` : `${Math.round(v)}°`, pad.l - 6, y);
+  }
   cctx.textBaseline = "top";
   cctx.textAlign = "left";
   cctx.fillText("0% Inicio", pad.l, h - 18);
@@ -1085,8 +1140,15 @@ $("video-file-input").onchange = (e) => { if (e.target.files?.[0]) processVideoI
 $("btn-cancel-proc").onclick = () => { state.cancelProc = true; };
 $("btn-record-webm").onclick = exportAnnotatedWebM;
 $("exercise-select").onchange = (e) => {
-  if (state.rawPoses) reanalyzeCurrentVideo(e.target.value);
-  else if (e.target.value !== "auto") loadDemo(e.target.value, state.demoMode);
+  const val = e.target.value;
+  if (state.rawPoses) reanalyzeCurrentVideo(val);
+  else if (val !== "auto") {
+    if (["squat", "deadlift", "bicep_curl", "pushup", "hip_thrust"].includes(val)) {
+      loadDemo(val, state.demoMode);
+    } else if (EXERCISES[val]) {
+      showToast(`Sube un vídeo para analizar «${EXERCISES[val].name_es}» (la simulación de ejemplo solo incluye 5 ejercicios base).`, 4600);
+    }
+  }
 };
 $("btn-demo-ideal").onclick = () => loadDemo(state.currentExercise, "ideal");
 $("btn-demo-fault").onclick = () => loadDemo(state.currentExercise, "fault");
@@ -1152,6 +1214,7 @@ window.addEventListener("keydown", (e) => {
   else if (e.code === "ArrowRight") { e.preventDefault(); setPlaying(false); jumpToFrame(state.frameIdx + 1); }
 });
 window.addEventListener("resize", resizeCanvases);
+populateExerciseSelect();
 resizeCanvases();
 loadDemo("squat", "ideal");
 requestAnimationFrame(tick);

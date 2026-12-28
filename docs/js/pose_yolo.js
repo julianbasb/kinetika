@@ -2,7 +2,7 @@
 // Detección multi-persona en una sola pasada (sin recorte ROI que pierda piernas en ejercicios
 // horizontales/reclinados como hip thrust, press de banca o flexiones).
 
-import { LM } from "./engine.js?v=8";
+import { LM } from "./engine.js?v=9";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.all.min.mjs";
 const ORT_WASM_PATHS = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/";

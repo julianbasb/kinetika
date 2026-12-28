@@ -228,8 +228,17 @@ def draw_pose_frame(
 
         arc_r = max(20, int(round(28 * scale)))
         ex_id = report["exercise"]["id"]
+        mode = report["exercise"].get("overlay_mode") or ("lower" if ex_id in ("squat", "lunge", "deadlift", "hip_thrust") else "upper")
 
-        if ex_id in ("squat", "lunge", "deadlift"):
+        if mode == "ankle":
+            toe_i = lm.LEFT_FOOT_INDEX if use_l else lm.RIGHT_FOOT_INDEX
+            if _vis(pose, knee_i) >= min_vis and _vis(pose, ankle_i) >= min_vis and _vis(pose, toe_i) >= min_vis:
+                a_col = COLOR_ERR if "pie" in fault_groups else COLOR_GOOD
+                _draw_angle_arc(canvas, _pt_px(pose, knee_i, w, h), _pt_px(pose, ankle_i, w, h), _pt_px(pose, toe_i, w, h), angles.get("ankle", 90.0), arc_r, a_col, "Tob")
+            if _vis(pose, hip_i) >= min_vis and _vis(pose, knee_i) >= min_vis and _vis(pose, ankle_i) >= min_vis:
+                k_col = COLOR_ERR if "pantorrilla" in fault_groups else COLOR_LEFT
+                _draw_angle_arc(canvas, _pt_px(pose, hip_i, w, h), _pt_px(pose, knee_i, w, h), _pt_px(pose, ankle_i, w, h), angles["knee"], arc_r, k_col, "Rod")
+        elif mode == "lower":
             if _vis(pose, hip_i) >= min_vis and _vis(pose, knee_i) >= min_vis and _vis(pose, ankle_i) >= min_vis:
                 k_col = COLOR_ERR if "pantorrilla" in fault_groups else COLOR_GOOD
                 _draw_angle_arc(canvas, _pt_px(pose, hip_i, w, h), _pt_px(pose, knee_i, w, h), _pt_px(pose, ankle_i, w, h), angles["knee"], arc_r, k_col, "Rod")
